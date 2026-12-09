@@ -4,7 +4,7 @@
 
 ## 项目概况
 
-CAN 下载器：Avalonia 12.1 + .NET 10，用来安装、更新 CAN 的各个客户端。已接入 CAN API（线上 https://api.ceruleanavi.net，源码在 `G:\can-api-main`）：登录、软件列表、下载、下载器自更新都是真实的。界面风格与 `can-client-ui`（飞行员 / 管制员 / 通播客户端）一致，`Styles/Theme/*`、`TitleBar`、`DialogView`、`ResizeGrips` 是那边的副本（命名空间不同），改动通用外观时两边要同步。
+CAN 下载器：Avalonia 12.1 + .NET 10，用来安装、更新 CAN 的各个客户端。已接入 CAN API（线上 https://api.ceruleanavi.net，源码在 monorepo 的 `web/can-api`）：登录、软件列表、下载、下载器自更新都是真实的。界面风格与 `can-client-ui`（飞行员 / 管制员 / 通播客户端）一致，`Styles/Theme/*`、`TitleBar`、`DialogView`、`ResizeGrips` 是那边的副本（命名空间不同），改动通用外观时两边要同步。
 
 ```bash
 dotnet build                                   # 通过 CanDownloader.slnx 编译，应当 0 警告 0 错误

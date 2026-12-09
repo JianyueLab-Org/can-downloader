@@ -33,7 +33,8 @@
 
 - `categories`：软件库分类（顺序即显示顺序）
 - `products`：按 API 的客户端名称（如 `audio-for-can`）提供名称、分类、图标字母与颜色、简介、可执行文件
-- `audio-for-can` 安装 C# 管制语音客户端，运行 `ControllerClient.exe`；`atis-for-can` 运行 `atis-for-can.exe`。两者版本独立，当前包只提供 Windows x64。
+- `audio-for-can` 安装 C# 管制语音客户端，运行 `ControllerClient.exe`；`atis-for-can` 运行 `atis-for-can.exe`。两者版本独立。
+- 平台覆盖面由各自的发布决定，`/api/v1/clients/latest` 的 `platforms` 字段才是准的：`audio-for-can` 有 `win-x64`、`macos-arm64`、`macos-universal`、`linux-x64`，`atis-for-can` 目前只有 `win-x64`。本下载器只装 Windows x64。
 
 API 里有、catalog.json 里没有的客户端也会出现，归入“其他”。
 
