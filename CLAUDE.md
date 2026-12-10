@@ -69,7 +69,6 @@ bash packaging/build.sh                                   # 在 macOS ARM64 / Li
 - `catalog.json` 既嵌入 exe（`LogicalName="catalog.json"`），也用 `Link="catalog.json"` 复制到编译输出目录根（方便修改，发布时不复制）。
 - 单文件发布时 SkiaSharp 包会带出 100 MB 的原生 .pdb，发布配置里已排除。
 - PowerShell 5 读不带 BOM 的 UTF-8 脚本会把中文弄乱；UI Automation 脚本里有中文时存成带 BOM 的文件。
-- can-api 的登录接口要求 `Content-Type: application/json`，否则返回 415。
 - 联调未部署的 can-api：设环境变量 `CAN_API_URL=http://127.0.0.1:端口` 启动下载器。
 - `packaging/` 下的脚本、`.desktop` 必须是 LF（`.gitattributes` 已设置；本机 `core.autocrlf=true`）。bash 里紧挨中文的变量写成 `${var}`（macOS 的 bash 会把全角标点读进变量名）。
 - .NET 单文件程序不能用 `strip` 处理，会截掉单文件程序的托管部分；macOS 直接把 ARM64 程序放进 `.app`，不需要额外启动器。

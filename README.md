@@ -162,7 +162,7 @@ packaging/
 ## 状态
 
 - [x] 自更新、按清单生成软件库、下载队列的界面
-- [x] CAN 账号 OAuth 登录、自动登录（需要在 platform.ceruleanavi.net 注册下载器，把 client_id 填入 `Services/OAuthLogin.cs`）
+- [x] CAN 账号 OAuth 登录、自动登录
 - [x] 从 API 获取软件列表；真实下载（续传、限速、并发、本站 / GitHub 下载源）、校验与安装
 - [x] 下载器自身的更新、CAN Pilot Client（从 can-api 的 `apps` 获取发布信息）
 - [ ] can-voice 新一代客户端（`/api/v1/voice/*`，目前还没有发布可安装的构建）
