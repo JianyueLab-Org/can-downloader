@@ -841,6 +841,21 @@ void OAuthTests()
         // 清除后真的删掉了
         AccountStore.SaveRefreshToken(AccountStore.Load(), null);
         Check(TokenVault.Load(id) is null && AccountStore.Load().TokenId is null);
+        // 开发版留下的未加密令牌文件：不使用，读取或清除时删除
+        var legacyDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData,
+            Environment.SpecialFolderOption.Create), "CAN Downloader", "credentials");
+        Directory.CreateDirectory(legacyDirectory);
+        foreach (var clear in new[] { false, true })
+        {
+            var legacyId = Guid.NewGuid().ToString("N");
+            var legacy = Path.Combine(legacyDirectory, legacyId);
+            File.WriteAllText(legacy, Convert.ToBase64String("RT-legacy"u8.ToArray()));
+            var old = new AccountSettings { AutoLogin = true, RetentionExpiresAt = DateTimeOffset.UtcNow.AddDays(1), TokenId = legacyId };
+            AccountStore.Save(old);
+            if (clear) AccountStore.SaveRefreshToken(old, null);
+            else Check(Await(LoginViewModel.TryResumeAsync()) is null);
+            Check(!File.Exists(legacy));
+        }
         // 账号文件写不进去：不抛出异常，不留下找不到的令牌
         var accountPath = Path.Combine(AppPaths.Data, "account.dev.json");
         var unsaved = AccountStore.Load();

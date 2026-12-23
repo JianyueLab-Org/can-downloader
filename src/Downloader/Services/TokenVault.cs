@@ -38,6 +38,7 @@ public static class TokenVault
     {
         if (!Guid.TryParseExact(id, "N", out _))
             return null;
+        DeleteLegacyFile(id);
         try
         {
             var secret = ReadKeyring(id);
@@ -52,8 +53,25 @@ public static class TokenVault
 
     public static void Delete(string id)
     {
-        if (Guid.TryParseExact(id, "N", out _))
-            DeleteKeyring(id);
+        if (!Guid.TryParseExact(id, "N", out _))
+            return;
+        DeleteLegacyFile(id);
+        DeleteKeyring(id);
+    }
+
+    /// <summary>3.0.4 之后的开发版在密钥环不可用时把令牌存成没有加密的文件；不再读取，只负责删除。</summary>
+    private static void DeleteLegacyFile(string id)
+    {
+        try
+        {
+            var path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CAN Downloader", "credentials", id);
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log.Warn($"删除旧的登录授权文件失败：{ex.Message}");
+        }
     }
 
     private static string? ReadKeyring(string id) => OperatingSystem.IsMacOS()
