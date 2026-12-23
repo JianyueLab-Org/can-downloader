@@ -113,7 +113,7 @@ public static class LocalData
             }
             else
             {
-                // 账号文件里有 refresh 令牌，macOS / Linux 上没有 DPAPI，只让当前用户读写
+                // 只让当前用户读写
                 Directory.CreateDirectory(Root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
                 using (var file = new FileStream(temp, new FileStreamOptions
                        {
@@ -149,19 +149,23 @@ public sealed class AccountSettings
 
     public DateTimeOffset? RetentionExpiresAt { get; set; }
 
-    /// <summary>refresh 令牌（每次刷新都会换新）。Windows 上用 DPAPI 加密（只有当前用户能解开），macOS / Linux 上文件权限为只有当前用户可读写（600）。</summary>
+    /// <summary>refresh 令牌（每次刷新都会换新），用 DPAPI 加密，只有当前用户能解开。只在 Windows 上使用；其他平台上只会是旧版本留下的，下次保存时移走。</summary>
     public string? RefreshToken { get; set; }
+
+    /// <summary>macOS / Linux：令牌在 <see cref="TokenVault"/> 里的编号，令牌本身不在这个文件里。</summary>
+    public string? TokenId { get; set; }
 }
 
 public static class AccountStore
 {
-    private const string FileName = "account.json";
+    /// <summary>联调（CAN_API_URL）时另存一份，不把线上的令牌发给别的 API，也不覆盖它。</summary>
+    private static string FileName => CanApi.IsCustom ? "account.dev.json" : "account.json";
     private static readonly byte[] Entropy = "CAN-Downloader-oauth"u8.ToArray();
 
     public static AccountSettings Load()
     {
         var settings = LocalData.Load<AccountSettings>(FileName) ?? new AccountSettings();
-        if (settings.RefreshToken is not null
+        if ((settings.RefreshToken ?? settings.TokenId) is not null
             && (!settings.AutoLogin || settings.RetentionExpiresAt is null || settings.RetentionExpiresAt <= DateTimeOffset.UtcNow))
             SaveRefreshToken(settings, null);
         return settings;
@@ -171,6 +175,8 @@ public static class AccountStore
 
     public static string? LoadRefreshToken(AccountSettings settings)
     {
+        if (!OperatingSystem.IsWindows() && settings.TokenId is { } id)
+            return TokenVault.Load(id);
         if (settings.RefreshToken is not { Length: > 0 } stored)
             return null;
         try
@@ -189,20 +195,22 @@ public static class AccountStore
     /// <summary>保存或清除（<paramref name="refreshToken"/> 为 null）refresh 令牌，并写入文件。</summary>
     public static void SaveRefreshToken(AccountSettings settings, string? refreshToken)
     {
-        if (refreshToken is null)
+        var previous = settings.TokenId;
+        settings.RefreshToken = null;
+        settings.TokenId = null;
+        if (refreshToken is not null)
         {
-            settings.RefreshToken = null;
-            settings.RetentionExpiresAt = null;
-        }
-        else
-        {
-            var bytes = Encoding.UTF8.GetBytes(refreshToken);
             if (OperatingSystem.IsWindows())
-                bytes = ProtectedData.Protect(bytes, Entropy, DataProtectionScope.CurrentUser);
-            settings.RefreshToken = Convert.ToBase64String(bytes);
-            settings.RetentionExpiresAt = DateTimeOffset.UtcNow.AddDays(30);
+                settings.RefreshToken = Convert.ToBase64String(
+                    ProtectedData.Protect(Encoding.UTF8.GetBytes(refreshToken), Entropy, DataProtectionScope.CurrentUser));
+            else
+                settings.TokenId = TokenVault.Store(refreshToken);
         }
+        settings.RetentionExpiresAt = (settings.RefreshToken ?? settings.TokenId) is null ? null : DateTimeOffset.UtcNow.AddDays(30);
         Save(settings);
+        // 新的记下之后再删旧的
+        if (!OperatingSystem.IsWindows() && previous is not null)
+            TokenVault.Delete(previous);
     }
 }
 

@@ -23,7 +23,7 @@ bash packaging/build.sh                                   # 在 macOS ARM64 / Li
 |---|---|
 | 启动流程：**启动窗口 → 登录窗口 → 主界面**，窗口切换都在 `App.axaml.cs` | |
 | 启动窗口：先检查下载器自身更新（检查中 → 已是最新 / 发现新版本 → 下载 → 安装并重启；失败时 重试 / 退出） | `Views/SplashWindow.axaml`，`ViewModels/SelfUpdateViewModel.cs` |
-| 登录窗口：**登录后才能进入主界面，没有离线模式**。OAuth 2.1 授权码 + PKCE（公开客户端，在 https://platform.ceruleanavi.net 注册，client_id 是 `OAuthLogin.RegisteredClientId`，环境变量 `CAN_OAUTH_CLIENT_ID` 可覆盖）：浏览器打开授权页，`127.0.0.1` 随机端口收回调（注册的回调地址 `http://127.0.0.1/callback`，端口不参与匹配），scope `openid profile email offline_access`；“自动登录”保存 DPAPI 加密的 refresh 令牌（每次刷新都换新，要保存新的）；退出登录时吊销。下载器不接触密码 | `Views/LoginWindow.axaml`，`ViewModels/LoginViewModel.cs`，`Services/OAuthLogin.cs` |
+| 登录窗口：**登录后才能进入主界面，没有离线模式**。OAuth 2.1 授权码 + PKCE（公开客户端，在 https://platform.ceruleanavi.net 注册，client_id 是 `OAuthLogin.RegisteredClientId`，环境变量 `CAN_OAUTH_CLIENT_ID` 可覆盖）：浏览器打开授权页，`127.0.0.1` 随机端口收回调（注册的回调地址 `http://127.0.0.1/callback`，端口不参与匹配），scope `openid profile email`，勾选“自动登录”时才加 `offline_access`；发现文档里的地址必须可信（`CanApi.IsTrustedApi` / `IsTrustedWebsite`），OAuth 请求不跟随重定向；userinfo 只有 401 才算令牌失效；“自动登录”保存 refresh 令牌（每次刷新都换新，要保存新的）：Windows 用 DPAPI 加密存 `account.json`；macOS 存钥匙串、Linux 存 Secret Service（`Services/TokenVault.cs`，用系统命令访问，令牌不放命令行参数），不可用时退回用户目录里 600 权限的文件，`account.json` 只存编号；退出登录时先清本机再吊销。下载器不接触密码 | `Views/LoginWindow.axaml`，`ViewModels/LoginViewModel.cs`，`Services/OAuthLogin.cs` |
 | CAN API 客户端（错误码转中文、代理与超时取自设置；OAuth 请求经 `SendRawAsync`） | `Services/CanApi.cs`、`Services/ApiModels.cs` |
 | 软件清单：由 `GET /api/v1/clients/latest` 生成——`apps` 包括 audio-for-can、atis-for-can、can-pilot、can-downloader，各自有版本、SHA-256、发布说明。`clients` 保留给旧消费者，同名条目优先用 `apps` 且只显示一次；`apps.can-downloader` 用于自更新，不进软件库。显示信息来自 `Assets/catalog.json`；`icon` 写 `Assets/icons/` 里的 SVG 文件名（24×24 线条图标，只用 `<path d>`，由 `Services/SvgIcon.cs` 读取，`Views/ProductTile` 绘制），否则当作图标块上的文字，Audio 运行 `ControllerClient.exe`、ATIS 运行 `atis-for-can.exe`。**软件库完全由 API 决定**，不要在代码里写死软件列表 | `ViewModels/Manifest.cs`，`Assets/catalog.json` |
 | 自更新：下载 → 核对 SHA-256 → 解压为 `<原名>.new` → 以 `--apply-update <pid>` 启动它并退出 → 新版本先把自己完整复制到原位置旁的 `.tmp`，再一步替换原程序（`File.Replace`，原程序留作 `.old`，下次启动删除），失败时原程序不变。替换的对象：Windows `Downloader.exe`、Linux `Downloader`、macOS 整个 `CAN Downloader.app`（新包先复制到 `.tmp`，旧包改名 `.old` 后换上）。**不要在运行中给程序文件（或所在的 .app）改名后继续运行**（单文件程序之后加载程序集会失败）。程序目录不可写（如 Linux 的 /opt）时不自更新。自更新也使用设置里的下载缓存目录与限速；失败后重试前重新获取发布信息 | `Services/SelfUpdater.cs`、`ViewModels/SelfUpdateViewModel.cs` |
@@ -44,7 +44,7 @@ bash packaging/build.sh                                   # 在 macOS ARM64 / Li
 - **风格**：深色、极简、扁平、紧凑的开发者工具风格；不要 Fluent / Material 观感；不用渐变、玻璃拟态、夸张阴影；跨平台。
 - **不使用 FluentAvalonia**，底层是 Avalonia 自带的 `SimpleTheme`。
 - **字号小**：基础 12，控件高 26。
-- **跨平台**：Windows / macOS / Linux 同一套界面；平台差异只放在 `Services/Platform.cs`、`AppPaths`、`SelfUpdater`、`Shell`、`Services/DesktopIntegration.cs`，界面里不判断平台。
+- **跨平台**：Windows / macOS / Linux 同一套界面；平台差异只放在 `Services/Platform.cs`、`AppPaths`、`SelfUpdater`、`Shell`、`TokenVault`、`Services/DesktopIntegration.cs`，界面里不判断平台。
 - **窗口**：无系统标题栏（`WindowDecorations="None"`），拖动工具栏空白处移动；主窗口右上角 — / ✕，边缘由 `ResizeGrips` 缩放；没有底部状态栏。子窗口用 `Views/TitleBar` 自绘标题栏；打开设置时主窗口蒙上暗色遮罩。
 - 设置界面：左侧菜单 + 右侧面板 + 底部 确定/应用/取消，“应用”只在有改动时可用。
 
@@ -70,7 +70,7 @@ bash packaging/build.sh                                   # 在 macOS ARM64 / Li
 - 单文件发布时 SkiaSharp 包会带出 100 MB 的原生 .pdb，发布配置里已排除。
 - PowerShell 5 读不带 BOM 的 UTF-8 脚本会把中文弄乱；UI Automation 脚本里有中文时存成带 BOM 的文件。
 - can-api 的登录接口要求 `Content-Type: application/json`，否则返回 415。
-- 联调未部署的 can-api：设环境变量 `CAN_API_URL=http://127.0.0.1:端口` 启动下载器。
+- 联调未部署的 can-api：设环境变量 `CAN_API_URL=http://127.0.0.1:端口` 启动下载器（非本机地址必须 https；令牌另存 `account.dev.json`）。
 - `packaging/` 下的脚本、`.desktop` 必须是 LF（`.gitattributes` 已设置；本机 `core.autocrlf=true`）。bash 里紧挨中文的变量写成 `${var}`（macOS 的 bash 会把全角标点读进变量名）。
 - .NET 单文件程序不能用 `strip` 处理，会截掉单文件程序的托管部分；macOS 直接把 ARM64 程序放进 `.app`，不需要额外启动器。
 

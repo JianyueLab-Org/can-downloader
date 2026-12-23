@@ -40,14 +40,14 @@ public sealed partial class LoginViewModel : ViewModelBase
     public static async Task<UserAccount?> TryResumeAsync()
     {
         var settings = AccountStore.Load();
-        if (!settings.AutoLogin || AccountStore.LoadRefreshToken(settings) is not { } refreshToken)
+        if (!settings.AutoLogin || await Task.Run(() => AccountStore.LoadRefreshToken(settings)) is not { } refreshToken)
             return null;
 
         try
         {
             var tokens = await OAuthLogin.RefreshAsync(refreshToken);
             // refresh 令牌每次都会换新，旧的已作废，必须保存新的
-            AccountStore.SaveRefreshToken(settings, tokens.RefreshToken);
+            await Task.Run(() => AccountStore.SaveRefreshToken(settings, tokens.RefreshToken));
             var user = await OAuthLogin.GetUserAsync(tokens.AccessToken);
             Log.Info($"自动登录：{user.Username}");
             return UserAccount.From(user);
@@ -56,7 +56,7 @@ public sealed partial class LoginViewModel : ViewModelBase
         {
             // 授权被撤销或过期时丢掉保存的令牌；网络问题时保留，下次再试
             if (ex.Code is "invalid_grant" or "invalid_token")
-                AccountStore.SaveRefreshToken(settings, null);
+                await Task.Run(() => AccountStore.SaveRefreshToken(settings, null));
             Log.Warn($"自动登录失败：{ex.Code}");
             return null;
         }
@@ -100,10 +100,13 @@ public sealed partial class LoginViewModel : ViewModelBase
         IsBusy = true;
         _signIn = new CancellationTokenSource(SignInTimeout);
         var token = _signIn.Token;
+        var issued = false;
+        var completed = false;
         try
         {
             StatusText = "已在浏览器中打开 CAN 网站，请在网页上登录并授权…";
-            var tokens = await OAuthLogin.SignInAsync(token);
+            var tokens = await OAuthLogin.SignInAsync(AutoLogin, token);
+            issued = true;
             StatusText = "正在读取账号信息…";
             var user = await OAuthLogin.GetUserAsync(tokens.AccessToken, token);
 
@@ -115,7 +118,8 @@ public sealed partial class LoginViewModel : ViewModelBase
             }
 
             _settings.AutoLogin = AutoLogin;
-            AccountStore.SaveRefreshToken(_settings, AutoLogin ? tokens.RefreshToken : null);
+            await Task.Run(() => AccountStore.SaveRefreshToken(_settings, AutoLogin ? tokens.RefreshToken : null));
+            completed = true;
             Log.Info($"登录成功：{user.Username}（自动登录 {AutoLogin}）");
             LoggedIn?.Invoke(this, UserAccount.From(user));
         }
@@ -128,6 +132,11 @@ public sealed partial class LoginViewModel : ViewModelBase
             Log.Warn($"登录失败：{ex.Code}");
             ErrorText = ex.Message;
         }
+        catch (System.Net.Sockets.SocketException ex)
+        {
+            Log.Error("登录：无法接收浏览器的回调", ex);
+            ErrorText = $"无法在本机接收登录结果：{ex.Message}";
+        }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
         {
             // 打不开浏览器
@@ -136,6 +145,9 @@ public sealed partial class LoginViewModel : ViewModelBase
         }
         finally
         {
+            // 已拿到令牌但没有完成登录（取消、读不到账号信息）：在后台吊销，不留在服务器上
+            if (issued && !completed)
+                _ = OAuthLogin.SignOutAsync();
             _cancelledByUser = false;
             _signIn.Dispose();
             _signIn = null;
