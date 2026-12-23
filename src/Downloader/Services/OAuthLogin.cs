@@ -172,7 +172,9 @@ public static class OAuthLogin
             throw new ApiException("discovery", $"无法读取登录服务的配置（HTTP {(int)response.StatusCode}）。", response.StatusCode);
         var discovery = await ReadJsonAsync<Discovery>(response, ct)
                         ?? throw new ApiException("discovery", "无法解析登录服务的配置。");
-        if (discovery.AuthorizationEndpoint.Length == 0 || discovery.TokenEndpoint.Length == 0 || discovery.UserinfoEndpoint.Length == 0)
+        // JSON 里显式的 null 会写进这些属性
+        if (string.IsNullOrEmpty(discovery.AuthorizationEndpoint) || string.IsNullOrEmpty(discovery.TokenEndpoint)
+            || string.IsNullOrEmpty(discovery.UserinfoEndpoint))
             throw new ApiException("discovery", "登录服务的配置不完整。");
         // 令牌只发给 CAN API，授权页只打开 CAN 网站（地址会交给系统打开，不能是任意协议）
         if (!CanApi.IsTrustedApi(discovery.Issuer) || !CanApi.IsTrustedApi(discovery.TokenEndpoint) || !CanApi.IsTrustedApi(discovery.UserinfoEndpoint)

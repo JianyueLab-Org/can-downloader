@@ -207,9 +207,24 @@ public static class AccountStore
                 settings.TokenId = TokenVault.Store(refreshToken);
         }
         settings.RetentionExpiresAt = (settings.RefreshToken ?? settings.TokenId) is null ? null : DateTimeOffset.UtcNow.AddDays(30);
-        Save(settings);
-        // 新的记下之后再删旧的
-        if (!OperatingSystem.IsWindows() && previous is not null)
+        var saved = true;
+        try { LocalData.Save(FileName, settings, throwOnError: true); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // 不影响本次使用，下次启动需要重新登录
+            Log.Warn($"保存 {FileName} 失败：{ex.Message}");
+            saved = false;
+        }
+        if (OperatingSystem.IsWindows())
+            return;
+        // 编号没有写进文件的令牌以后找不到，不留在密钥环里
+        if (!saved && settings.TokenId is { } orphan)
+        {
+            TokenVault.Delete(orphan);
+            settings.TokenId = null;
+        }
+        // 旧令牌已经换新作废或正在退出登录，写入失败也要删除
+        if (previous is not null)
             TokenVault.Delete(previous);
     }
 }

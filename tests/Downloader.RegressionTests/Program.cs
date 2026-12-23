@@ -746,6 +746,14 @@ void OAuthTests()
         // 清除后真的删掉了
         AccountStore.SaveRefreshToken(AccountStore.Load(), null);
         Check(TokenVault.Load(id) is null && AccountStore.Load().TokenId is null);
+        // 账号文件写不进去：不抛出异常，不留下找不到的令牌
+        var accountPath = Path.Combine(AppPaths.Data, "account.dev.json");
+        var unsaved = AccountStore.Load();
+        File.Delete(accountPath);
+        Directory.CreateDirectory(accountPath);
+        AccountStore.SaveRefreshToken(unsaved, "RT-lost");
+        Check(unsaved.TokenId is null);
+        Directory.Delete(accountPath);
         // 旧版本存在账号文件里的令牌：仍能登录，换新后移走
         AccountStore.Save(new AccountSettings
         {
@@ -759,7 +767,8 @@ void OAuthTests()
     // 配置不是 JSON、含有不可信的地址：不抛出未处理的异常，不发出令牌，保留授权
     foreach (var body in new[]
              {
-                 "<html>portal</html>", "null", Discovery(issuer: "https://evil.example"),
+                 "<html>portal</html>", "null", """{"issuer":null,"authorization_endpoint":null,"token_endpoint":null,"userinfo_endpoint":null}""",
+                 Discovery(issuer: "https://evil.example"),
                  Discovery(token: "https://evil.example/token"), Discovery(authorize: "file:///c:/windows/notepad.exe")
              })
     {
