@@ -12,13 +12,36 @@ namespace Downloader.Services;
 public sealed class CanApi
 {
     public const string ApiHost = "api.ceruleanavi.net";
-    /// <summary>API 地址。环境变量 CAN_API_URL 可以指向本地运行的 can-api，仅供开发测试。</summary>
+    private static readonly Uri OfficialUri = new($"https://{ApiHost}/");
+    /// <summary>
+    /// API 地址。环境变量 CAN_API_URL 可以指向本地运行的 can-api，仅供开发测试；
+    /// 必须是 https，只有本机（环回地址）可以用 http，否则忽略。
+    /// </summary>
     public static readonly Uri BaseUri =
         Environment.GetEnvironmentVariable("CAN_API_URL") is { Length: > 0 } custom
         && Uri.TryCreate(custom.TrimEnd('/') + "/", UriKind.Absolute, out var uri)
+        && (uri.Scheme == Uri.UriSchemeHttps || IsLoopbackHttp(uri))
             ? uri
-            : new Uri($"https://{ApiHost}/");
+            : OfficialUri;
+    /// <summary>正在使用 CAN_API_URL 指定的 API，而不是线上的。</summary>
+    public static bool IsCustom => !SameOrigin(BaseUri, OfficialUri);
     public static readonly Uri WebsiteUri = new("https://ceruleanavi.net/");
+
+    private static bool IsLoopbackHttp(Uri uri) => uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback;
+
+    private static bool SameOrigin(Uri a, Uri b) =>
+        Uri.Compare(a, b, UriComponents.SchemeAndServer, UriFormat.SafeUnescaped, StringComparison.OrdinalIgnoreCase) == 0;
+
+    /// <summary>可以把令牌发到这个地址：线上 API 或当前使用的 API；联调时本机的 can-api 也算（localhost 与 127.0.0.1 可能混用）。</summary>
+    public static bool IsTrustedApi(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri)
+        && (SameOrigin(uri, OfficialUri) || SameOrigin(uri, BaseUri) || IsCustom && IsLoopbackHttp(uri));
+
+    /// <summary>可以在浏览器里打开的授权页：CAN 网站及其子域名（https），联调时还有本机和当前使用的 API。</summary>
+    public static bool IsTrustedWebsite(string url) =>
+        IsTrustedApi(url)
+        || Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps && uri.IsDefaultPort
+        && (uri.Host == WebsiteUri.Host || uri.Host.EndsWith("." + WebsiteUri.Host, StringComparison.Ordinal));
     public static string SignUpUrl => new Uri(WebsiteUri, "signup").ToString();
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
@@ -28,8 +51,9 @@ public sealed class CanApi
     private string _configKey = "";
     private HttpClient _http;
     private HttpClient _downloads;
+    private HttpClient _oauth;
 
-    private CanApi() => (_http, _downloads) = CreateClients(ProxyMode.System, null, TimeSpan.FromSeconds(15));
+    private CanApi() => (_http, _downloads, _oauth) = CreateClients(ProxyMode.System, null, TimeSpan.FromSeconds(15));
 
     /// <summary>按设置里的代理与超时重建连接；设置没变时什么都不做。进行中的下载继续使用旧连接。</summary>
     public void Configure(SettingsViewModel settings)
@@ -50,7 +74,7 @@ public sealed class CanApi
         _configError = mode == ProxyMode.Custom && proxy is null
             ? $"自定义代理地址“{settings.ProxyHost.Trim()}”无效，请在设置的“网络”中修改。"
             : null;
-        (_http, _downloads) = CreateClients(mode, proxy, timeout);
+        (_http, _downloads, _oauth) = CreateClients(mode, proxy, timeout);
         if (_configError is not null)
             Log.Warn($"网络设置：{_configError}");
         else
@@ -83,13 +107,14 @@ public sealed class CanApi
 
     private enum ProxyMode { None, System, Custom }
 
-    private (HttpClient Api, HttpClient Downloads) CreateClients(ProxyMode mode, Uri? proxy, TimeSpan timeout)
+    private (HttpClient Api, HttpClient Downloads, HttpClient OAuth) CreateClients(ProxyMode mode, Uri? proxy, TimeSpan timeout)
     {
-        SocketsHttpHandler Handler(bool decompress)
+        SocketsHttpHandler Handler(bool decompress, bool redirect = true)
         {
             var handler = new SocketsHttpHandler
             {
                 UseCookies = false,
+                AllowAutoRedirect = redirect,
                 PooledConnectionLifetime = TimeSpan.FromMinutes(5),
                 ConnectTimeout = timeout,
                 AutomaticDecompression = decompress ? DecompressionMethods.All : DecompressionMethods.None
@@ -116,7 +141,10 @@ public sealed class CanApi
         // 下载可能持续很久，不设整体超时；连接超时由 ConnectTimeout 控制
         var downloads = new HttpClient(Handler(decompress: false)) { BaseAddress = BaseUri, Timeout = Timeout.InfiniteTimeSpan };
         downloads.DefaultRequestHeaders.UserAgent.Add(userAgent);
-        return (api, downloads);
+        // 登录请求不跟随重定向：307 / 308 会把请求里的令牌原样发到另一个地址
+        var oauth = new HttpClient(Handler(decompress: true, redirect: false)) { BaseAddress = BaseUri, Timeout = timeout };
+        oauth.DefaultRequestHeaders.UserAgent.Add(userAgent);
+        return (api, downloads, oauth);
     }
 
     // ========== 发布信息 ==========
@@ -147,9 +175,9 @@ public sealed class CanApi
 
     // ========== 登录（OAuth，见 OAuthLogin） ==========
 
-    /// <summary>发送请求并返回原始响应（不检查状态码），网络错误与超时转换成 <see cref="ApiException"/>。调用方释放响应。</summary>
+    /// <summary>发送登录请求并返回原始响应（不检查状态码，不跟随重定向），网络错误与超时转换成 <see cref="ApiException"/>。调用方释放响应。</summary>
     public Task<HttpResponseMessage> SendRawAsync(HttpRequestMessage request, CancellationToken ct) =>
-        Send(_http, request, HttpCompletionOption.ResponseContentRead, ct);
+        Send(_oauth, request, HttpCompletionOption.ResponseContentRead, ct);
 
     // ========== 请求 ==========
 

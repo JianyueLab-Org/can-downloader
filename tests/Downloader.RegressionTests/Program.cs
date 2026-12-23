@@ -25,6 +25,15 @@ if (args.FirstOrDefault() == "--instance")
     Thread.Sleep(int.Parse(args[1]));
     return;
 }
+// OAuth：CAN_API_URL 只在进程启动时读取，所以在子进程里连接本机的假登录服务。
+if (args.FirstOrDefault() == "--oauth")
+{
+    OAuthTests();
+    return;
+}
+// 输出 CAN_API_URL 是否生效：退出码 0 使用线上 API，2 使用指定的 API。
+if (args.FirstOrDefault() == "--api")
+    Environment.Exit(CanApi.IsCustom ? 2 : 0);
 if (args.FirstOrDefault() == "--interrupt")
 {
     var dir = args[1];
@@ -50,6 +59,27 @@ var count = 0;
 AppBuilder.Configure<Application>().UseHeadless(new AvaloniaHeadlessPlatformOptions()).SetupWithoutStarting();
 try
 {
+    Run("CAN_API_URL 只接受 https 或本机的 http", () =>
+    {
+        foreach (var (url, code) in new[]
+                 {
+                     ("http://api.ceruleanavi.net", 0), ("http://192.0.2.1:8080", 0), ("file:///c:/x", 0), ("https://api.ceruleanavi.net/", 0),
+                     ("http://127.0.0.1:8080", 2), ("http://localhost:8080", 2), ("https://staging.example", 2)
+                 })
+            Check(ChildWithApi(url, "--api") == code);
+    });
+    Run("线上配置只信任 CAN 的地址", () =>
+    {
+        Check(CanApi.IsTrustedApi("https://api.ceruleanavi.net/api/oauth/token"));
+        Check(!CanApi.IsTrustedApi("http://api.ceruleanavi.net/api/oauth/token"));
+        Check(!CanApi.IsTrustedApi("https://api.ceruleanavi.net.evil.example/token"));
+        Check(!CanApi.IsTrustedApi("https://api.ceruleanavi.net@evil.example/token"));
+        Check(!CanApi.IsTrustedApi("http://127.0.0.1:8080/token"));
+        Check(CanApi.IsTrustedWebsite("https://ceruleanavi.net/oauth/authorize"));
+        Check(!CanApi.IsTrustedWebsite("https://evilceruleanavi.net/oauth/authorize"));
+        Check(!CanApi.IsTrustedWebsite("file://ceruleanavi.net/x.exe"));
+    });
+    Run("OAuth 登录、自动登录与退出登录的异常处理", () => Check(ChildWithApi($"http://127.0.0.1:{FreePort()}", "--oauth") == 0));
     Run("C# 客户端清单保留独立版本、摘要和可执行文件且不重复", () =>
     {
         var latest = JsonSerializer.Deserialize<ClientsLatest>("""
@@ -623,6 +653,181 @@ Process StartChild(params string[] arguments)
     info.ArgumentList.Add(Assembly.GetExecutingAssembly().Location);
     foreach (var argument in arguments) info.ArgumentList.Add(argument);
     return Process.Start(info)!;
+}
+int ChildWithApi(string api, params string[] arguments)
+{
+    var info = new ProcessStartInfo("dotnet") { UseShellExecute = false };
+    info.ArgumentList.Add(Assembly.GetExecutingAssembly().Location);
+    foreach (var argument in arguments) info.ArgumentList.Add(argument);
+    info.Environment["CAN_API_URL"] = api;
+    using var child = Process.Start(info)!;
+    if (!child.WaitForExit(90000)) { child.Kill(true); throw new TimeoutException("子进程超时"); }
+    return child.ExitCode;
+}
+int FreePort()
+{
+    using var probe = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+    probe.Start();
+    return ((IPEndPoint)probe.LocalEndpoint).Port;
+}
+void OAuthTests()
+{
+    AppBuilder.Configure<Application>().UseHeadless(new AvaloniaHeadlessPlatformOptions()).SetupWithoutStarting();
+    var api = CanApi.BaseUri.ToString().TrimEnd('/');
+    var requests = new System.Collections.Concurrent.ConcurrentQueue<(string Path, string Body)>();
+    // 路径 → 状态码、内容；没有列出的按正常响应
+    var overrides = new Dictionary<string, (int Status, string Body)>();
+    using var server = new HttpListener();
+    server.Prefixes.Add(api + "/");
+    server.Start();
+    _ = Task.Run(async () =>
+    {
+        while (true)
+        {
+            var context = await server.GetContextAsync();
+            var path = context.Request.Url!.AbsolutePath;
+            using var reader = new StreamReader(context.Request.InputStream);
+            requests.Enqueue((path, await reader.ReadToEndAsync()));
+            var (status, body) = overrides.TryGetValue(path, out var custom) ? custom : (200, path switch
+            {
+                "/.well-known/openid-configuration" => Discovery(),
+                "/token" => """{"access_token":"AT","refresh_token":"RT-new","expires_in":3600}""",
+                "/userinfo" => """{"sub":"1000","name":"测试"}""",
+                _ => ""
+            });
+            context.Response.StatusCode = status;
+            if (status == 307) context.Response.RedirectLocation = api + "/stolen";
+            await context.Response.OutputStream.WriteAsync(System.Text.Encoding.UTF8.GetBytes(body));
+            context.Response.Close();
+        }
+    });
+    string Discovery(string? issuer = null, string? token = null, string? authorize = null) => JsonSerializer.Serialize(new Dictionary<string, string>
+    {
+        ["issuer"] = issuer ?? api, ["authorization_endpoint"] = authorize ?? api + "/authorize", ["token_endpoint"] = token ?? api + "/token",
+        ["userinfo_endpoint"] = api + "/userinfo", ["revocation_endpoint"] = api + "/revoke"
+    });
+    T Await<T>(Task<T> task) { Wait(() => task.IsCompleted); return task.GetAwaiter().GetResult(); }
+    string? Saved() => AccountStore.LoadRefreshToken(AccountStore.Load());
+    void Reset(string? path = null, int status = 200, string body = "")
+    {
+        typeof(OAuthLogin).GetField("_discovery", BindingFlags.Static | BindingFlags.NonPublic)!.SetValue(null, null);
+        requests.Clear();
+        overrides.Clear();
+        if (path is not null) overrides[path] = (status, body);
+        var settings = AccountStore.Load();
+        settings.AutoLogin = true;
+        AccountStore.SaveRefreshToken(settings, "RT-old");
+    }
+    const string wellKnown = "/.well-known/openid-configuration";
+    var production = Path.Combine(AppPaths.Data, "account.json");
+    var productionBefore = File.Exists(production) ? File.ReadAllText(production) : null;
+
+    // 正常：换新并保存
+    Reset();
+    Check(Await(LoginViewModel.TryResumeAsync())?.CanId == "1000" && Saved() == "RT-new");
+    Check(requests.Any(r => r.Path == "/token" && r.Body.Contains("refresh_token=RT-old")));
+    // 联调用的令牌单独保存，不动线上的
+    Check((File.Exists(production) ? File.ReadAllText(production) : null) == productionBefore);
+
+    if (!OperatingSystem.IsWindows())
+    {
+        // 令牌在系统密钥环或用户目录里，账号文件里只有编号
+        var id = AccountStore.Load().TokenId!;
+        var account = File.ReadAllText(Path.Combine(AppPaths.Data, "account.dev.json"));
+        Check(AccountStore.Load().RefreshToken is null && !account.Contains("RT-new")
+              && !account.Contains(Convert.ToBase64String("RT-new"u8.ToArray())));
+        var fallback = Path.Combine(TokenVault.FallbackDirectory, id);
+        Console.WriteLine(File.Exists(fallback) ? "  令牌保存在用户目录的文件里" : "  令牌保存在系统密钥环里");
+        if (File.Exists(fallback))
+        {
+            Check(File.GetUnixFileMode(fallback) == (UnixFileMode.UserRead | UnixFileMode.UserWrite));
+            Check(File.GetUnixFileMode(TokenVault.FallbackDirectory) == (UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute));
+        }
+        // 清除后真的删掉了
+        AccountStore.SaveRefreshToken(AccountStore.Load(), null);
+        Check(TokenVault.Load(id) is null && AccountStore.Load().TokenId is null);
+        // 账号文件写不进去：不抛出异常，不留下找不到的令牌
+        var accountPath = Path.Combine(AppPaths.Data, "account.dev.json");
+        var unsaved = AccountStore.Load();
+        File.Delete(accountPath);
+        Directory.CreateDirectory(accountPath);
+        AccountStore.SaveRefreshToken(unsaved, "RT-lost");
+        Check(unsaved.TokenId is null);
+        Directory.Delete(accountPath);
+        // 旧版本存在账号文件里的令牌：仍能登录，换新后移走
+        AccountStore.Save(new AccountSettings
+        {
+            AutoLogin = true, RetentionExpiresAt = DateTimeOffset.UtcNow.AddDays(1), RefreshToken = Convert.ToBase64String("RT-old"u8.ToArray())
+        });
+        requests.Clear();
+        Check(Await(LoginViewModel.TryResumeAsync()) is not null && Saved() == "RT-new" && AccountStore.Load().RefreshToken is null);
+        Check(requests.Any(r => r.Path == "/token" && r.Body.Contains("refresh_token=RT-old")));
+    }
+
+    // 配置不是 JSON、含有不可信的地址：不抛出未处理的异常，不发出令牌，保留授权
+    foreach (var body in new[]
+             {
+                 "<html>portal</html>", "null", """{"issuer":null,"authorization_endpoint":null,"token_endpoint":null,"userinfo_endpoint":null}""",
+                 Discovery(issuer: "https://evil.example"),
+                 Discovery(token: "https://evil.example/token"), Discovery(authorize: "file:///c:/windows/notepad.exe")
+             })
+    {
+        Reset(wellKnown, 200, body);
+        Check(Await(LoginViewModel.TryResumeAsync()) is null && Saved() == "RT-old");
+        Check(requests.All(r => r.Path == wellKnown));
+    }
+
+    // 令牌请求不跟随重定向
+    Reset("/token", 307);
+    Check(Await(LoginViewModel.TryResumeAsync()) is null && requests.All(r => r.Path != "/stolen"));
+
+    // 账号信息：暂时的错误保留授权，401 才清除；没有 sub 不算登录
+    foreach (var (status, body, saved) in new (int, string, string?)[]
+             { (503, "", "RT-new"), (429, "", "RT-new"), (200, "<html>", "RT-new"), (200, "{}", "RT-new"), (401, "", null) })
+    {
+        Reset("/userinfo", status, body);
+        Check(Await(LoginViewModel.TryResumeAsync()) is null && Saved() == saved);
+    }
+
+    // 退出登录：无论吊销是否成功都清除本机授权；失败时有提示
+    foreach (var (path, status, body, ok) in new[] { ("/revoke", 200, "", true), ("/revoke", 500, "", false), (wellKnown, 200, "<html>", false) })
+    {
+        Reset();
+        Check(Await(LoginViewModel.TryResumeAsync()) is not null);
+        Reset(path, status, body);
+        var vm = new MainWindowViewModel(new UpdateManifest(), new SettingsViewModel(), new UserAccount("1000", "测试", null, 0));
+        var left = false;
+        vm.LoginRequested += (_, _) => left = true;
+        var logout = vm.LogoutAsync();
+        Wait(() => logout.IsCompleted);
+        logout.GetAwaiter().GetResult();
+        Check(left && Saved() is null && OAuthLogin.Current is null && (vm.LogoutNotice.Length == 0) == ok);
+    }
+
+    // 浏览器登录：回调路径必须完全一致；不自动登录时不申请 refresh 令牌，退出时吊销 access 令牌
+    foreach (var offline in new[] { false, true })
+    {
+        Reset();
+        if (!offline) overrides["/token"] = (200, """{"access_token":"AT","expires_in":3600}""");
+        var rejected = false;
+        var scope = "";
+        using var timeout = new CancellationTokenSource(10000);
+        var tokens = Await(OAuthLogin.SignInAsync(offline, timeout.Token, url => _ = Task.Run(async () =>
+        {
+            var query = new Uri(url).Query[1..].Split('&').Select(p => p.Split('=')).ToDictionary(p => p[0], p => Uri.UnescapeDataString(p[1]));
+            scope = query["scope"];
+            using var browser = new HttpClient();
+            using var wrong = await browser.GetAsync($"{query["redirect_uri"]}EVIL?code=BAD&state={query["state"]}");
+            rejected = wrong.StatusCode == HttpStatusCode.NotFound;
+            using var right = await browser.GetAsync($"{query["redirect_uri"]}?code=GOOD&state={query["state"]}");
+        })));
+        Check(rejected && tokens.AccessToken == "AT" && requests.Any(r => r.Path == "/token" && r.Body.Contains("code=GOOD")));
+        Check(scope.Split(' ').Contains("offline_access") == offline);
+        Check(Await(OAuthLogin.SignOutAsync()));
+        Check(requests.Any(r => r.Path == "/revoke" && r.Body.Contains(offline ? "token=RT-new" : "token=AT")));
+    }
+    AccountStore.SaveRefreshToken(AccountStore.Load(), null);
+    File.Delete(Path.Combine(AppPaths.Data, "account.dev.json"));
 }
 int Child(params string[] arguments)
 {

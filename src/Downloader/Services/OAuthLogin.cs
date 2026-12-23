@@ -1,5 +1,4 @@
 using System.Net;
-using System.Net.Http.Json;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
@@ -24,8 +23,10 @@ public static class OAuthLogin
     public static string ClientId =>
         Environment.GetEnvironmentVariable("CAN_OAUTH_CLIENT_ID") is { Length: > 0 } custom ? custom.Trim() : RegisteredClientId;
 
-    /// <summary>offline_access 才会发 refresh 令牌，用于“自动登录”。</summary>
-    private const string Scope = "openid profile email offline_access";
+    private const string Scope = "openid profile email";
+
+    /// <summary>有这个 scope 才会发 refresh 令牌。只在勾选“自动登录”时申请，否则服务器上会留下没人用、也没人吊销的长期令牌。</summary>
+    private const string OfflineScope = " offline_access";
 
     private const string CallbackPath = "/callback";
 
@@ -37,6 +38,7 @@ public static class OAuthLogin
 
     private sealed class Discovery
     {
+        [JsonPropertyName("issuer")] public string Issuer { get; set; } = "";
         [JsonPropertyName("authorization_endpoint")] public string AuthorizationEndpoint { get; set; } = "";
         [JsonPropertyName("token_endpoint")] public string TokenEndpoint { get; set; } = "";
         [JsonPropertyName("userinfo_endpoint")] public string UserinfoEndpoint { get; set; } = "";
@@ -62,9 +64,10 @@ public static class OAuthLogin
 
     /// <summary>
     /// 完整的浏览器登录：打开授权页，等待回调，换取令牌。<paramref name="ct"/> 取消即放弃等待。
+    /// <paramref name="offlineAccess"/> 为 true 时申请 refresh 令牌（自动登录用）。
     /// <paramref name="openBrowser"/> 默认用系统浏览器打开授权页（测试时可替换）。
     /// </summary>
-    public static async Task<OAuthTokens> SignInAsync(CancellationToken ct, Action<string>? openBrowser = null)
+    public static async Task<OAuthTokens> SignInAsync(bool offlineAccess, CancellationToken ct, Action<string>? openBrowser = null)
     {
         if (ClientId.Length == 0)
             throw new ApiException("oauth_not_configured", "下载器还没有配置 OAuth client_id（在 platform.ceruleanavi.net 注册后填入）。");
@@ -75,6 +78,9 @@ public static class OAuthLogin
         var state = RandomUrlSafe(16);
 
         using var listener = new TcpListener(IPAddress.Loopback, 0);
+        // Windows 默认允许其他程序用 SO_REUSEADDR 绑定同一端口，抢走回调
+        if (OperatingSystem.IsWindows())
+            listener.ExclusiveAddressUse = true;
         listener.Start();
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
         var redirectUri = $"http://127.0.0.1:{port}{CallbackPath}";
@@ -82,7 +88,7 @@ public static class OAuthLogin
         var authorize = discovery.AuthorizationEndpoint
                         + (discovery.AuthorizationEndpoint.Contains('?') ? "&" : "?")
                         + Query(("response_type", "code"), ("client_id", ClientId), ("redirect_uri", redirectUri),
-                            ("scope", Scope), ("state", state), ("code_challenge", challenge), ("code_challenge_method", "S256"));
+                            ("scope", offlineAccess ? Scope + OfflineScope : Scope), ("state", state), ("code_challenge", challenge), ("code_challenge_method", "S256"));
         Log.Info($"OAuth：打开浏览器授权，回调端口 {port}");
         (openBrowser ?? (url => Shell.Open(url)))(authorize);
 
@@ -108,35 +114,52 @@ public static class OAuthLogin
         using var request = new HttpRequestMessage(HttpMethod.Get, discovery.UserinfoEndpoint);
         request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", accessToken);
         using var response = await CanApi.Shared.SendRawAsync(request, ct);
-        if (!response.IsSuccessStatusCode)
+        // 只有 401 表示令牌失效；限流、服务器故障等是暂时的，不能因此丢掉保存的授权
+        if (response.StatusCode == HttpStatusCode.Unauthorized)
             throw new ApiException("invalid_token", "登录已失效，请重新登录。", response.StatusCode);
-        var info = await response.Content.ReadFromJsonAsync<Userinfo>(Json, ct)
-                   ?? throw new ApiException("invalid_response", "服务器没有返回账号信息。");
+        if (!response.IsSuccessStatusCode)
+            throw new ApiException("userinfo", $"无法读取账号信息（HTTP {(int)response.StatusCode}），请稍后再试。", response.StatusCode);
+        var info = await ReadJsonAsync<Userinfo>(response, ct);
+        if (info is null || string.IsNullOrWhiteSpace(info.Sub))
+            throw new ApiException("invalid_response", "服务器没有返回账号信息。");
         return new ApiUser { Username = info.Sub, Name = info.Name ?? "", Email = info.Email, Rating = info.Rating ?? -1 };
     }
 
-    /// <summary>退出登录：吊销本次登录的 refresh 令牌。失败不影响本机退出。</summary>
-    public static async Task SignOutAsync()
+    /// <summary>
+    /// 退出登录：吊销本次登录的令牌（有 refresh 令牌时吊销它，服务器会一并作废同一授权的 access 令牌）。
+    /// 失败不影响本机退出，返回 false 表示服务器上的授权可能仍然有效。
+    /// </summary>
+    public static async Task<bool> SignOutAsync()
     {
-        var refreshToken = Current?.RefreshToken;
+        var tokens = Current;
         Current = null;
-        if (string.IsNullOrEmpty(refreshToken) || ClientId.Length == 0)
-            return;
+        if (tokens is null || ClientId.Length == 0)
+            return true;
+        var (token, hint) = tokens.RefreshToken is { Length: > 0 } refresh
+            ? (refresh, "refresh_token")
+            : (tokens.AccessToken, "access_token");
         try
         {
             var discovery = await GetDiscoveryAsync(CancellationToken.None);
             if (discovery.RevocationEndpoint is not { Length: > 0 } endpoint)
-                return;
+            {
+                Log.Warn("OAuth：服务器没有提供吊销地址");
+                return false;
+            }
             using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
             {
-                Content = new FormUrlEncodedContent([new("token", refreshToken), new("token_type_hint", "refresh_token"), new("client_id", ClientId)])
+                Content = new FormUrlEncodedContent([new("token", token), new("token_type_hint", hint), new("client_id", ClientId)])
             };
-            using var _ = await CanApi.Shared.SendRawAsync(request, CancellationToken.None);
+            using var response = await CanApi.Shared.SendRawAsync(request, CancellationToken.None);
+            if (response.IsSuccessStatusCode)
+                return true;
+            Log.Warn($"OAuth：吊销令牌失败：HTTP {(int)response.StatusCode}");
         }
         catch (ApiException ex)
         {
             Log.Warn($"OAuth：吊销令牌失败：{ex.Message}");
         }
+        return false;
     }
 
     private static async Task<Discovery> GetDiscoveryAsync(CancellationToken ct)
@@ -147,10 +170,25 @@ public static class OAuthLogin
         using var response = await CanApi.Shared.SendRawAsync(request, ct);
         if (!response.IsSuccessStatusCode)
             throw new ApiException("discovery", $"无法读取登录服务的配置（HTTP {(int)response.StatusCode}）。", response.StatusCode);
-        var discovery = await response.Content.ReadFromJsonAsync<Discovery>(Json, ct);
-        if (discovery is null || discovery.AuthorizationEndpoint.Length == 0 || discovery.TokenEndpoint.Length == 0)
+        var discovery = await ReadJsonAsync<Discovery>(response, ct)
+                        ?? throw new ApiException("discovery", "无法解析登录服务的配置。");
+        // JSON 里显式的 null 会写进这些属性
+        if (string.IsNullOrEmpty(discovery.AuthorizationEndpoint) || string.IsNullOrEmpty(discovery.TokenEndpoint)
+            || string.IsNullOrEmpty(discovery.UserinfoEndpoint))
             throw new ApiException("discovery", "登录服务的配置不完整。");
+        // 令牌只发给 CAN API，授权页只打开 CAN 网站（地址会交给系统打开，不能是任意协议）
+        if (!CanApi.IsTrustedApi(discovery.Issuer) || !CanApi.IsTrustedApi(discovery.TokenEndpoint) || !CanApi.IsTrustedApi(discovery.UserinfoEndpoint)
+            || discovery.RevocationEndpoint is { Length: > 0 } revocation && !CanApi.IsTrustedApi(revocation)
+            || !CanApi.IsTrustedWebsite(discovery.AuthorizationEndpoint))
+            throw new ApiException("discovery", "登录服务的配置里有不可信的地址，已停止登录。");
         return _discovery = discovery;
+    }
+
+    /// <summary>读取 JSON 响应；不是 JSON（例如网关返回的 HTML 页面）时返回 null，由调用方报错。</summary>
+    private static async Task<T?> ReadJsonAsync<T>(HttpResponseMessage response, CancellationToken ct) where T : class
+    {
+        try { return JsonSerializer.Deserialize<T>(await response.Content.ReadAsByteArrayAsync(ct), Json); }
+        catch (JsonException) { return null; }
     }
 
     private static async Task<OAuthTokens> RequestTokensAsync(Discovery discovery, CancellationToken ct, params (string Key, string Value)[] form)
@@ -160,9 +198,7 @@ public static class OAuthLogin
             Content = new FormUrlEncodedContent(form.Select(f => new KeyValuePair<string, string>(f.Key, f.Value)))
         };
         using var response = await CanApi.Shared.SendRawAsync(request, ct);
-        TokenResponse? body = null;
-        try { body = await response.Content.ReadFromJsonAsync<TokenResponse>(Json, ct); }
-        catch (JsonException) { /* 非 JSON 的错误页 */ }
+        var body = await ReadJsonAsync<TokenResponse>(response, ct);
 
         if (!response.IsSuccessStatusCode || body?.AccessToken is not { Length: > 0 } access)
         {
@@ -236,7 +272,7 @@ public static class OAuthLogin
             {
                 await using var stream = client.GetStream();
                 var target = await ReadRequestTargetAsync(stream, ct);
-                if (target is null || !target.StartsWith(CallbackPath, StringComparison.Ordinal))
+                if (target?.Split('?', 2)[0] != CallbackPath)
                 {
                     await RespondAsync(stream, 404, "Not Found", "", ct);
                     return;

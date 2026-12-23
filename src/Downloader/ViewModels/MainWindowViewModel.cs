@@ -78,13 +78,17 @@ public sealed partial class MainWindowViewModel : ViewModelBase
     /// <summary>退出登录：回到登录窗口。</summary>
     public event EventHandler? LoginRequested;
 
+    /// <summary>退出登录时服务器上的授权没有撤销成功的提示，在登录窗口显示。</summary>
+    public string LogoutNotice { get; private set; } = "";
+
     /// <summary>退出登录：停止下载（已下载的部分保留，下次可续传），吊销 OAuth 授权，回到登录窗口。</summary>
     public async Task LogoutAsync()
     {
         await StopAsync();
-        await OAuthLogin.SignOutAsync();
-        var account = AccountStore.Load();
-        AccountStore.SaveRefreshToken(account, null);
+        // 先清除本机的授权：吊销要联网，可能很慢或失败，不能影响本机退出
+        await Task.Run(() => AccountStore.SaveRefreshToken(AccountStore.Load(), null));
+        if (!await OAuthLogin.SignOutAsync())
+            LogoutNotice = "已在本机退出登录，但没能在服务器上撤销授权。可以在 CAN 网站的「已授权应用」中撤销。";
         Log.Info("退出登录");
         LoginRequested?.Invoke(this, EventArgs.Empty);
     }

@@ -129,9 +129,9 @@ public partial class App : Application
         _ = vm.StartAsync();
     }
 
-    private void ShowLogin(UpdateManifest? manifest, Window previous)
+    private void ShowLogin(UpdateManifest? manifest, Window previous, string notice = "")
     {
-        var vm = new LoginViewModel(manifest);
+        var vm = new LoginViewModel(manifest) { ErrorText = notice };
         var login = new LoginWindow { DataContext = vm };
         vm.LoggedIn += (_, account) =>
         {
@@ -165,7 +165,7 @@ public partial class App : Application
         vm.LoginRequested += (_, _) =>
         {
             if (IsCurrent(main))
-                ShowLogin(vm.Manifest, main);
+                ShowLogin(vm.Manifest, main, vm.LogoutNotice);
         };
 
         SwitchTo(main, previous);

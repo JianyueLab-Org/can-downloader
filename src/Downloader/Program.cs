@@ -11,8 +11,10 @@ internal static class Program
     public static void Main(string[] args)
     {
         Log.Info($"启动 {AppInfo.Name} {AppInfo.Version}，{PlatformInfo.Name}");
-        if (CanApi.BaseUri.Host != CanApi.ApiHost)
+        if (CanApi.IsCustom)
             Log.Warn($"使用环境变量 CAN_API_URL 指定的 API：{CanApi.BaseUri}");
+        else if (Environment.GetEnvironmentVariable("CAN_API_URL") is { Length: > 0 })
+            Log.Warn("环境变量 CAN_API_URL 是线上地址或无效（必须是 https，或本机的 http），使用线上 API");
         // 自更新的第二步：本次启动只为把新版本复制到原位置，不显示界面
         if (SelfUpdater.TryApplyFromArgs(args))
             return;
