@@ -20,6 +20,11 @@ public sealed partial class SettingsViewModel : ViewModelBase
         .Where(p => p.CanWrite && p.SetMethod!.IsPublic && p.Name != nameof(IsDirty))
         .ToArray();
 
+    /// <summary>上次保存（或还原）时的设置，<see cref="IsDirty"/> 与它比较。</summary>
+    private Dictionary<string, object?> _saved;
+
+    public SettingsViewModel() => _saved = Snapshot();
+
     public static SettingsViewModel Load()
     {
         var settings = new SettingsViewModel();
@@ -81,18 +86,22 @@ public sealed partial class SettingsViewModel : ViewModelBase
         MarkSaved();
     }
 
-    /// <summary>有未应用的修改时启用“应用”按钮。</summary>
+    /// <summary>有未应用的修改时启用“应用”按钮；改回原来的值就不算修改。</summary>
     [ObservableProperty]
     private bool _isDirty;
 
     protected override void OnPropertyChanged(PropertyChangedEventArgs e)
     {
         base.OnPropertyChanged(e);
-        if (e.PropertyName is not (nameof(IsDirty) or nameof(SpeedLimitText) or nameof(IsCustomProxy) or nameof(UseGitHub)))
-            IsDirty = true;
+        if (e.PropertyName != nameof(IsDirty))
+            IsDirty = Persisted.Any(p => !Equals(p.GetValue(this), _saved[p.Name]));
     }
 
-    public void MarkSaved() => IsDirty = false;
+    public void MarkSaved()
+    {
+        _saved = Snapshot();
+        IsDirty = false;
+    }
 
     // —— 常规 ——
     [ObservableProperty] private bool _launchAtStartup;

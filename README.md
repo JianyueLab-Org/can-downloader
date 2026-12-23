@@ -6,7 +6,7 @@
 
 | 功能 | API |
 |---|---|
-| 登录（OAuth 2.1 授权码 + PKCE，公开客户端，在 [platform.ceruleanavi.net](https://platform.ceruleanavi.net/) 注册） | 发现文档 `/.well-known/openid-configuration`；授权页 `https://ceruleanavi.net/oauth/authorize`（由发现文档给出）；`/api/oauth/token`、`/api/oauth/userinfo`、`/api/oauth/revoke` |
+| 登录（OAuth 2.1 授权码 + PKCE，公开客户端，在 [platform.ceruleanavi.net](https://platform.ceruleanavi.net/) 注册） | 发现文档 `/.well-known/openid-configuration`；授权页 `https://ceruleanavi.net/oauth/authorize`（由发现文档给出）；`/api/oauth/token`、`/api/oauth/jwks`（校验 id_token）、`/api/oauth/userinfo`、`/api/oauth/revoke` |
 | 软件列表与版本 | `GET /api/v1/clients/latest`：`apps` 是独立发布的程序（`audio-for-can`、`atis-for-can`、`can-pilot`、`can-downloader`），各自有版本、SHA-256 和发布说明；`clients` 保留给旧消费者，同名条目以 `apps` 为准，只显示一次 |
 | 下载器自更新 | `apps.can-downloader`（下载地址同下） |
 | 各平台安装包 | `clients.<名称>.platforms` / `apps.<名称>.platforms`（可选）：以平台标识为键（`win-x64`、`osx-arm64`、`osx-universal`、`linux-x64`、`linux-arm64`），值为 `{download, origin, size, sha256}`。没有时顶层地址是 Windows 版，见下面“平台” |
@@ -34,7 +34,8 @@
 - `categories`：软件库分类（顺序即显示顺序）
 - `products`：按 API 的客户端名称（如 `audio-for-can`）提供名称、分类、图标字母与颜色、简介、可执行文件
 - `audio-for-can` 安装 C# 管制语音客户端，运行 `ControllerClient.exe`；`atis-for-can` 运行 `atis-for-can.exe`。两者版本独立。
-- 平台覆盖面由各自的发布决定，`/api/v1/clients/latest` 的 `platforms` 字段才是准的：`audio-for-can` 有 `win-x64`、`macos-arm64`、`macos-universal`、`linux-x64`，`atis-for-can` 目前只有 `win-x64`。本下载器只装 Windows x64。
+- 平台覆盖面由各自的发布决定，`/api/v1/clients/latest` 的 `platforms` 字段才是准的：目前 `audio-for-can`、`can-pilot` 有 `win-x64`、`osx-arm64`、`linux-x64`，`atis-for-can` 只有 `win-x64`。下载器只列出有本机平台安装包的软件。
+- `msfs-for-can`、`xpc-for-can` 已由 `can-pilot` 取代，API 不再发布；catalog.json 里保留条目只用于显示以前安装的（“已下架”）。
 
 API 里有、catalog.json 里没有的客户端也会出现，归入“其他”。
 
@@ -75,7 +76,7 @@ macOS 同样一个程序一个子文件夹。安装后也可运行 `.app/Content
 |---|---|
 | `apps/<客户端名>` | 默认安装位置（设置里可改，相对路径按上面的目录计算） |
 | `downloads/` | 安装包缓存；下载先写 `.part`，暂停或网络中断后用 Range 续传 |
-| `data/` | `settings.json` 设置、`installs.json` 安装记录、`account.json` 自动登录选项与 refresh 令牌（Windows 上 DPAPI 加密；macOS / Linux 上只有编号，令牌在钥匙串 / 系统密钥环里。Linux 需要 `secret-tool`，包名 libsecret-tools 或 libsecret；不可用时存到 `~/.local/share/CAN Downloader/credentials`，目录 700、文件 600） |
+| `data/` | `settings.json` 设置、`installs.json` 安装记录、`account.json` 自动登录选项与 refresh 令牌（Windows 上 DPAPI 加密；macOS / Linux 上只有编号，令牌在钥匙串 / 系统密钥环里。Linux 需要 `secret-tool`，包名 libsecret-tools 或 libsecret；不可用时不保存令牌，主界面会提示，下次启动需要重新登录） |
 | `logs/` | 日志，每天一个文件（`2026-10-23.log`）；记录启动、每个 API 请求、登录结果、下载 / 安装 / 卸载、错误。不记录令牌和授权码 |
 
 日志自动保留最近 30 天，并隐藏用户目录、邮箱和网络地址中的敏感内容。自动登录默认关闭，启用后保存的授权在本地最多保留 30 天，每次刷新后重新计时；退出登录会清除授权。

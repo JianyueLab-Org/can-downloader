@@ -7,8 +7,7 @@ namespace Downloader.Services;
 /// <summary>
 /// macOS / Linux 上保存 refresh 令牌的地方（Windows 用 DPAPI，见 <see cref="AccountStore"/>）：
 /// macOS 的钥匙串、Linux 的 Secret Service（GNOME 密钥环、KWallet），都用系统自带的命令访问，令牌只经过标准输入输出，不出现在命令行参数里。
-/// 密钥环不可用（没有安装 secret-tool、没有桌面会话）时放到用户目录的文件里，目录 700、文件 600。
-/// 不放程序目录：程序目录可以整个复制给别人。
+/// 密钥环不可用（没有安装 secret-tool、没有桌面会话）时不保存，不退回到没有加密的文件：下次启动需要重新登录。
 /// </summary>
 public static class TokenVault
 {
@@ -16,12 +15,7 @@ public static class TokenVault
     /// <summary>密钥环可能弹出解锁窗口等用户输入，不能一直等。</summary>
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
 
-    /// <summary>密钥环不可用时存放令牌的目录，始终在用户目录里。</summary>
-    public static string FallbackDirectory => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.Create),
-        "CAN Downloader", "credentials");
-
-    /// <summary>保存令牌，返回之后读取用的编号；都保存不了时返回 null。每次用新编号，不会读到以前的令牌。</summary>
+    /// <summary>保存令牌，返回之后读取用的编号；密钥环不可用时返回 null。每次用新编号，不会读到以前的令牌。</summary>
     public static string? Store(string token)
     {
         var id = Guid.NewGuid().ToString("N");
@@ -35,9 +29,9 @@ public static class TokenVault
         if (ReadKeyring(id) == secret)
             return id;
 
-        Log.Warn("系统密钥环不可用，登录授权保存到用户目录（只有当前用户可读写）");
+        Log.Warn("系统密钥环不可用，不保存登录授权");
         DeleteKeyring(id);
-        return WriteFile(id, secret) ? id : null;
+        return null;
     }
 
     public static string? Load(string id)
@@ -46,10 +40,10 @@ public static class TokenVault
             return null;
         try
         {
-            var secret = File.Exists(FilePath(id)) ? File.ReadAllText(FilePath(id)) : ReadKeyring(id);
+            var secret = ReadKeyring(id);
             return secret is { Length: > 0 } ? Encoding.UTF8.GetString(Convert.FromBase64String(secret)) : null;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FormatException)
+        catch (FormatException ex)
         {
             Log.Warn($"读取登录授权失败：{ex.Message}");
             return null;
@@ -58,48 +52,8 @@ public static class TokenVault
 
     public static void Delete(string id)
     {
-        if (!Guid.TryParseExact(id, "N", out _))
-            return;
-        try
-        {
-            if (File.Exists(FilePath(id)))
-            {
-                File.Delete(FilePath(id));
-                return;
-            }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            Log.Warn($"删除登录授权失败：{ex.Message}");
-            return;
-        }
-        DeleteKeyring(id);
-    }
-
-    private static string FilePath(string id) => Path.Combine(FallbackDirectory, id);
-
-    private static bool WriteFile(string id, string secret)
-    {
-        if (OperatingSystem.IsWindows())
-            return false;
-        try
-        {
-            const UnixFileMode directoryMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
-            Directory.CreateDirectory(FallbackDirectory, directoryMode);
-            File.SetUnixFileMode(FallbackDirectory, directoryMode);
-            using var file = new FileStream(FilePath(id), new FileStreamOptions
-            {
-                Mode = FileMode.CreateNew, Access = FileAccess.Write,
-                UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
-            });
-            file.Write(Encoding.ASCII.GetBytes(secret));
-            return true;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            Log.Warn($"保存登录授权失败：{ex.Message}");
-            return false;
-        }
+        if (Guid.TryParseExact(id, "N", out _))
+            DeleteKeyring(id);
     }
 
     private static string? ReadKeyring(string id) => OperatingSystem.IsMacOS()

@@ -578,6 +578,49 @@ try
             if (File.Exists(aside)) File.Move(aside, path);
         }
     });
+    Run("设置改回原值后不再是未保存（#33）", () =>
+    {
+        var settings = new SettingsViewModel();
+        settings.AskInstallLocation = !settings.AskInstallLocation;
+        settings.LimitSpeed = !settings.LimitSpeed;
+        settings.AskInstallLocation = !settings.AskInstallLocation;
+        Check(settings.IsDirty);
+        settings.LimitSpeed = !settings.LimitSpeed;
+        Check(!settings.IsDirty);
+        // 基准是上次保存的值，不是最初的值
+        settings.MaxConcurrentDownloads = 4;
+        settings.MarkSaved();
+        settings.MaxConcurrentDownloads = 2;
+        Check(settings.IsDirty);
+        settings.MaxConcurrentDownloads = 4;
+        Check(!settings.IsDirty);
+    });
+    Run("搜索后详情始终对应可见的软件（#34）", () =>
+    {
+        var vm = new MainWindowViewModel(new UpdateManifest
+        {
+            Products = [new() { Id = "regression-audio", Name = "Audio", Version = "1" }, new() { Id = "regression-pilot", Name = "Pilot", Version = "1" }]
+        }, new SettingsViewModel(), new UserAccount("test", "测试", null, 0));
+        var window = new Downloader.Views.MainWindow { DataContext = vm };
+        window.Show();
+        var list = window.GetVisualDescendants().OfType<Avalonia.Controls.ListBox>().First();
+        void Selected(string? id)
+        {
+            Dispatcher.UIThread.RunJobs();
+            Check(vm.SelectedProduct?.Id == id && (list.SelectedItem as ProductViewModel)?.Id == id);
+        }
+        vm.SelectedEntry = vm.Products.Single(p => p.Id == "regression-audio");
+        Selected("regression-audio");
+        vm.SearchText = "audio";
+        Selected("regression-audio");
+        vm.SearchText = "pilot";
+        Selected("regression-pilot");
+        vm.SearchText = "没有这个软件";
+        Selected(null);
+        vm.SearchText = "";
+        Check(vm.SelectedProduct is not null);
+        window.Close();
+    });
     Run("自更新先完整写出新版本再替换，失败时原程序不变（#4）", () =>
     {
         var replace = typeof(SelfUpdater).GetMethod("ReplaceFile", BindingFlags.Static | BindingFlags.NonPublic)!;
@@ -674,9 +717,34 @@ void OAuthTests()
 {
     AppBuilder.Configure<Application>().UseHeadless(new AvaloniaHeadlessPlatformOptions()).SetupWithoutStarting();
     var api = CanApi.BaseUri.ToString().TrimEnd('/');
+    // Linux：用替身 secret-tool（CI 上没有桌面会话），不动真实的密钥环；有 locked 文件时表示密钥环不可用
+    var keyring = Directory.CreateTempSubdirectory("can-keyring-").FullName;
+    var locked = Path.Combine(keyring, "locked");
+    if (OperatingSystem.IsLinux())
+    {
+        var tool = Path.Combine(keyring, "secret-tool");
+        File.WriteAllText(tool, """
+            #!/bin/sh
+            dir=$(dirname "$0")
+            [ -e "$dir/locked" ] && exit 1
+            action=$1
+            for id; do :; done
+            case "$action" in
+              store) cat > "$dir/$id" ;;
+              lookup) cat "$dir/$id" 2>/dev/null ;;
+              clear) rm -f "$dir/$id" ;;
+            esac
+            """.ReplaceLineEndings("\n") + "\n");
+        File.SetUnixFileMode(tool, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        Environment.SetEnvironmentVariable("PATH", keyring + ":" + Environment.GetEnvironmentVariable("PATH"));
+    }
     var requests = new System.Collections.Concurrent.ConcurrentQueue<(string Path, string Body)>();
     // 路径 → 状态码、内容；没有列出的按正常响应
-    var overrides = new Dictionary<string, (int Status, string Body)>();
+    var overrides = new System.Collections.Concurrent.ConcurrentDictionary<string, (int Status, string Body)>();
+    using var rsa = System.Security.Cryptography.RSA.Create(2048);
+    using var otherRsa = System.Security.Cryptography.RSA.Create(2048);
+    // 设置后暂停这个路径的响应
+    (string Path, TaskCompletionSource Release)? hold = null;
     using var server = new HttpListener();
     server.Prefixes.Add(api + "/");
     server.Start();
@@ -693,18 +761,52 @@ void OAuthTests()
                 "/.well-known/openid-configuration" => Discovery(),
                 "/token" => """{"access_token":"AT","refresh_token":"RT-new","expires_in":3600}""",
                 "/userinfo" => """{"sub":"1000","name":"测试"}""",
+                "/jwks" => Jwks(),
                 _ => ""
             });
+            if (hold is { } held && held.Path == path) await held.Release.Task;
             context.Response.StatusCode = status;
             if (status == 307) context.Response.RedirectLocation = api + "/stolen";
-            await context.Response.OutputStream.WriteAsync(System.Text.Encoding.UTF8.GetBytes(body));
-            context.Response.Close();
+            try
+            {
+                await context.Response.OutputStream.WriteAsync(System.Text.Encoding.UTF8.GetBytes(body));
+                context.Response.Close();
+            }
+            catch (Exception ex) when (ex is HttpListenerException or IOException or ObjectDisposedException) { /* 客户端已取消 */ }
         }
     });
     string Discovery(string? issuer = null, string? token = null, string? authorize = null) => JsonSerializer.Serialize(new Dictionary<string, string>
     {
         ["issuer"] = issuer ?? api, ["authorization_endpoint"] = authorize ?? api + "/authorize", ["token_endpoint"] = token ?? api + "/token",
-        ["userinfo_endpoint"] = api + "/userinfo", ["revocation_endpoint"] = api + "/revoke"
+        ["userinfo_endpoint"] = api + "/userinfo", ["revocation_endpoint"] = api + "/revoke", ["jwks_uri"] = api + "/jwks"
+    });
+    string Url64(byte[] data) => Convert.ToBase64String(data).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+    string Jwks()
+    {
+        var key = rsa.ExportParameters(false);
+        return JsonSerializer.Serialize(new { keys = new[] { new { kty = "RSA", use = "sig", alg = "RS256", kid = "k1", n = Url64(key.Modulus!), e = Url64(key.Exponent!) } } });
+    }
+    string IdToken(string nonce, string? issuer = null, string? audience = null, int expiresIn = 3600, bool forged = false, string alg = "RS256")
+    {
+        var head = Url64(JsonSerializer.SerializeToUtf8Bytes(new { alg, typ = "JWT", kid = "k1" }));
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var payload = Url64(JsonSerializer.SerializeToUtf8Bytes(new
+            { iss = issuer ?? api, sub = "1000", aud = audience ?? OAuthLogin.ClientId, iat = now - 7200, exp = now + expiresIn, nonce }));
+        var signature = alg == "none" ? "" : Url64((forged ? otherRsa : rsa).SignData(System.Text.Encoding.ASCII.GetBytes($"{head}.{payload}"),
+            System.Security.Cryptography.HashAlgorithmName.SHA256, System.Security.Cryptography.RSASignaturePadding.Pkcs1));
+        return $"{head}.{payload}.{signature}";
+    }
+    string TokenBody(string? idToken, bool refresh = true) => JsonSerializer.Serialize(new Dictionary<string, object?>
+        { ["access_token"] = "AT", ["refresh_token"] = refresh ? "RT-new" : null, ["id_token"] = idToken, ["expires_in"] = 3600 });
+    Dictionary<string, string> Query(string url) =>
+        new Uri(url).Query[1..].Split('&').Select(p => p.Split('=')).ToDictionary(p => p[0], p => Uri.UnescapeDataString(p[1]));
+    // 代替浏览器：准备好令牌响应，然后带着授权码访问回调地址
+    Action<string> Browser(Func<string, string?> idToken) => url => _ = Task.Run(async () =>
+    {
+        var query = Query(url);
+        overrides["/token"] = (200, TokenBody(idToken(query["nonce"])));
+        using var browser = new HttpClient();
+        using var response = await browser.GetAsync($"{query["redirect_uri"]}?code=GOOD&state={query["state"]}");
     });
     T Await<T>(Task<T> task) { Wait(() => task.IsCompleted); return task.GetAwaiter().GetResult(); }
     string? Saved() => AccountStore.LoadRefreshToken(AccountStore.Load());
@@ -731,18 +833,11 @@ void OAuthTests()
 
     if (!OperatingSystem.IsWindows())
     {
-        // 令牌在系统密钥环或用户目录里，账号文件里只有编号
+        // 令牌在系统密钥环里，账号文件里只有编号
         var id = AccountStore.Load().TokenId!;
         var account = File.ReadAllText(Path.Combine(AppPaths.Data, "account.dev.json"));
         Check(AccountStore.Load().RefreshToken is null && !account.Contains("RT-new")
               && !account.Contains(Convert.ToBase64String("RT-new"u8.ToArray())));
-        var fallback = Path.Combine(TokenVault.FallbackDirectory, id);
-        Console.WriteLine(File.Exists(fallback) ? "  令牌保存在用户目录的文件里" : "  令牌保存在系统密钥环里");
-        if (File.Exists(fallback))
-        {
-            Check(File.GetUnixFileMode(fallback) == (UnixFileMode.UserRead | UnixFileMode.UserWrite));
-            Check(File.GetUnixFileMode(TokenVault.FallbackDirectory) == (UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute));
-        }
         // 清除后真的删掉了
         AccountStore.SaveRefreshToken(AccountStore.Load(), null);
         Check(TokenVault.Load(id) is null && AccountStore.Load().TokenId is null);
@@ -808,26 +903,122 @@ void OAuthTests()
     foreach (var offline in new[] { false, true })
     {
         Reset();
-        if (!offline) overrides["/token"] = (200, """{"access_token":"AT","expires_in":3600}""");
         var rejected = false;
         var scope = "";
         using var timeout = new CancellationTokenSource(10000);
         var tokens = Await(OAuthLogin.SignInAsync(offline, timeout.Token, url => _ = Task.Run(async () =>
         {
-            var query = new Uri(url).Query[1..].Split('&').Select(p => p.Split('=')).ToDictionary(p => p[0], p => Uri.UnescapeDataString(p[1]));
+            var query = Query(url);
+            overrides["/token"] = (200, TokenBody(IdToken(query["nonce"]), offline));
             scope = query["scope"];
             using var browser = new HttpClient();
             using var wrong = await browser.GetAsync($"{query["redirect_uri"]}EVIL?code=BAD&state={query["state"]}");
             rejected = wrong.StatusCode == HttpStatusCode.NotFound;
             using var right = await browser.GetAsync($"{query["redirect_uri"]}?code=GOOD&state={query["state"]}");
         })));
-        Check(rejected && tokens.AccessToken == "AT" && requests.Any(r => r.Path == "/token" && r.Body.Contains("code=GOOD")));
+        Check(rejected && tokens.AccessToken == "AT" && tokens.Subject == "1000" && requests.Any(r => r.Path == "/token" && r.Body.Contains("code=GOOD")));
         Check(scope.Split(' ').Contains("offline_access") == offline);
         Check(Await(OAuthLogin.SignOutAsync()));
         Check(requests.Any(r => r.Path == "/revoke" && r.Body.Contains(offline ? "token=RT-new" : "token=AT")));
     }
+
+    // id_token 校验不通过：不算登录，并吊销已经发出的令牌（#22）
+    foreach (var bad in new Func<string, string?>[]
+             {
+                 _ => null, _ => "not-a-jwt", _ => IdToken("other-nonce"), n => IdToken(n, issuer: "https://evil.example"),
+                 n => IdToken(n, audience: "other-client"), n => IdToken(n, expiresIn: -3600), n => IdToken(n, forged: true), n => IdToken(n, alg: "none")
+             })
+    {
+        Reset();
+        using var timeout = new CancellationTokenSource(10000);
+        var error = Assert<ApiException>(() => Await(OAuthLogin.SignInAsync(true, timeout.Token, Browser(bad))));
+        Check(error.Code == "invalid_id_token");
+        Wait(() => requests.Any(r => r.Path == "/revoke" && r.Body.Contains("token=RT-new")));
+        Check(OAuthLogin.Current is null);
+    }
+
+    // 登录窗口：软件清单获取失败不影响登录；账号不一致不算登录（#24）
+    foreach (var (sub, ok) in new[] { ("1000", true), ("2000", false) })
+    {
+        Reset("/userinfo", 200, $$"""{"sub":"{{sub}}"}""");
+        overrides["/api/v1/clients/latest"] = (503, "");
+        UserAccount? account = null;
+        var login = new LoginViewModel(null, Browser(n => IdToken(n))) { AutoLogin = true };
+        login.LoggedIn += (_, a) => account = a;
+        var run = login.LoginCommand.ExecuteAsync(null);
+        Wait(() => run.IsCompleted);
+        Check(ok ? account is { CanId: "1000", Email: null } && login.Manifest is null && Saved() == "RT-new"
+            : account is null && login.HasError && Saved() == "RT-old");
+        if (!ok) Wait(() => requests.Any(r => r.Path == "/revoke" && r.Body.Contains("token=RT-new")));
+    }
+
+    // 令牌保存不了：照常登录，主界面提示，不留下令牌（#25）
+    foreach (var keyringLocked in OperatingSystem.IsLinux() ? new[] { false, true } : [false])
+    {
+        Reset();
+        AccountStore.SaveRefreshToken(AccountStore.Load(), null);
+        UserAccount? account = null;
+        var login = new LoginViewModel(null, Browser(n => IdToken(n))) { AutoLogin = true };
+        login.LoggedIn += (_, a) => account = a;
+        var accountPath = Path.Combine(AppPaths.Data, "account.dev.json");
+        if (keyringLocked) File.WriteAllText(locked, "");
+        else
+        {
+            File.Delete(accountPath);
+            Directory.CreateDirectory(accountPath);
+        }
+        var run = login.LoginCommand.ExecuteAsync(null);
+        Wait(() => run.IsCompleted);
+        if (keyringLocked) File.Delete(locked);
+        else Directory.Delete(accountPath);
+        bool Warned() => new MainWindowViewModel(null, new SettingsViewModel(), account!).Notices.Any(n => n.Text.Contains("无法安全地保存登录授权"));
+        Check(account is not null && Saved() is null && AccountStore.SaveFailed && Warned());
+        if (OperatingSystem.IsLinux()) Check(Directory.GetFiles(keyring).Length == 1);
+        // 之后保存成功就不再提示
+        Reset();
+        Check(!AccountStore.SaveFailed && !Warned());
+    }
+
+    // 等待服务器响应时关闭登录窗口：之后到达的响应不会登录，也不保存令牌（#28）
+    foreach (var path in new[] { "/token", "/userinfo", "/api/v1/clients/latest" })
+    {
+        Reset();
+        AccountStore.SaveRefreshToken(AccountStore.Load(), null);
+        var release = new TaskCompletionSource();
+        hold = (path, release);
+        var loggedIn = false;
+        var login = new LoginViewModel(null, Browser(n => IdToken(n))) { AutoLogin = true };
+        login.LoggedIn += (_, _) => loggedIn = true;
+        var window = new Downloader.Views.LoginWindow { DataContext = login };
+        window.Show();
+        var run = login.LoginCommand.ExecuteAsync(null);
+        Wait(() => requests.Any(r => r.Path == path));
+        window.Close();
+        Wait(() => run.IsCompleted);
+        hold = null;
+        release.SetResult();
+        Thread.Sleep(100);
+        Dispatcher.UIThread.RunJobs();
+        Check(!loggedIn && Saved() is null && login.IsIdle);
+    }
+
+    // 还在等浏览器时关闭窗口：停止监听，之后的回调连不上（#28）
+    {
+        Reset();
+        var callback = "";
+        var login = new LoginViewModel(null, url => callback = Query(url)["redirect_uri"]);
+        var window = new Downloader.Views.LoginWindow { DataContext = login };
+        window.Show();
+        var run = login.LoginCommand.ExecuteAsync(null);
+        Wait(() => callback.Length > 0);
+        window.Close();
+        Wait(() => run.IsCompleted);
+        using var probe = new System.Net.Sockets.TcpClient();
+        Assert<System.Net.Sockets.SocketException>(() => probe.Connect("127.0.0.1", new Uri(callback).Port), allowDerived: true);
+    }
     AccountStore.SaveRefreshToken(AccountStore.Load(), null);
     File.Delete(Path.Combine(AppPaths.Data, "account.dev.json"));
+    Directory.Delete(keyring, true);
 }
 int Child(params string[] arguments)
 {
