@@ -25,8 +25,12 @@ public sealed partial class LoginViewModel : ViewModelBase
     private readonly AccountSettings _settings = AccountStore.Load();
     private CancellationTokenSource? _signIn;
 
-    public LoginViewModel(UpdateManifest? manifest)
+    private readonly Action<string>? _openBrowser;
+
+    /// <param name="openBrowser">打开授权页的方法，默认用系统浏览器（测试时可替换）。</param>
+    public LoginViewModel(UpdateManifest? manifest, Action<string>? openBrowser = null)
     {
+        _openBrowser = openBrowser;
         Manifest = manifest;
         if (manifest?.Launcher is { } launcher && VersionUtil.IsNewer(launcher.Version, AppInfo.Version))
             LauncherUpdateText = $"{AppInfo.Name} {launcher.Version} 已发布（当前 {AppInfo.Version}）";
@@ -48,7 +52,7 @@ public sealed partial class LoginViewModel : ViewModelBase
             var tokens = await OAuthLogin.RefreshAsync(refreshToken);
             // refresh 令牌每次都会换新，旧的已作废，必须保存新的
             await Task.Run(() => AccountStore.SaveRefreshToken(settings, tokens.RefreshToken));
-            var user = await OAuthLogin.GetUserAsync(tokens.AccessToken);
+            var user = await OAuthLogin.GetUserAsync(tokens);
             Log.Info($"自动登录：{user.Username}");
             return UserAccount.From(user);
         }
@@ -101,24 +105,31 @@ public sealed partial class LoginViewModel : ViewModelBase
         _signIn = new CancellationTokenSource(SignInTimeout);
         var token = _signIn.Token;
         var issued = false;
+        var stored = false;
         var completed = false;
         try
         {
             StatusText = "已在浏览器中打开 CAN 网站，请在网页上登录并授权…";
-            var tokens = await OAuthLogin.SignInAsync(AutoLogin, token);
+            var tokens = await OAuthLogin.SignInAsync(AutoLogin, token, _openBrowser);
             issued = true;
             StatusText = "正在读取账号信息…";
-            var user = await OAuthLogin.GetUserAsync(tokens.AccessToken, token);
+            var user = await OAuthLogin.GetUserAsync(tokens, token);
 
             // 登录后获取软件清单（启动时获取失败的话）；仍然失败时进入主界面后可重试
             if (Manifest is null)
             {
                 try { Manifest = await ManifestSource.FetchAsync(token); }
                 catch (ApiException) { /* 主界面显示“检查更新” */ }
+                // 登录时限在这时到了也不算登录失败：账号已经验证过
+                catch (OperationCanceledException) when (!_cancelledByUser) { }
             }
 
+            ThrowIfCancelledByUser();
             _settings.AutoLogin = AutoLogin;
+            stored = true;
             await Task.Run(() => AccountStore.SaveRefreshToken(_settings, AutoLogin ? tokens.RefreshToken : null));
+            // 保存可能要等密钥环，期间取消的话也不能再进入主界面
+            ThrowIfCancelledByUser();
             completed = true;
             Log.Info($"登录成功：{user.Username}（自动登录 {AutoLogin}）");
             LoggedIn?.Invoke(this, UserAccount.From(user));
@@ -145,7 +156,9 @@ public sealed partial class LoginViewModel : ViewModelBase
         }
         finally
         {
-            // 已拿到令牌但没有完成登录（取消、读不到账号信息）：在后台吊销，不留在服务器上
+            // 已拿到令牌但没有完成登录（取消、读不到账号信息）：清除刚保存的，在后台吊销，不留在服务器上
+            if (stored && !completed)
+                await Task.Run(() => AccountStore.SaveRefreshToken(_settings, null));
             if (issued && !completed)
                 _ = OAuthLogin.SignOutAsync();
             _cancelledByUser = false;
@@ -158,11 +171,19 @@ public sealed partial class LoginViewModel : ViewModelBase
 
     private bool _cancelledByUser;
 
+    private void ThrowIfCancelledByUser()
+    {
+        if (_cancelledByUser)
+            throw new OperationCanceledException();
+    }
+
     [RelayCommand]
     private void CancelLogin()
     {
+        if (_signIn is null)
+            return;
         _cancelledByUser = true;
-        _signIn?.Cancel();
+        _signIn.Cancel();
     }
 
     /// <summary>等待浏览器授权时不可用（先取消登录），不会一边登录一边更新。</summary>

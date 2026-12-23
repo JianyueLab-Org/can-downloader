@@ -4,11 +4,16 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.IdentityModel.JsonWebTokens;
+using Microsoft.IdentityModel.Tokens;
 
 namespace Downloader.Services;
 
-/// <summary>OAuth 令牌。access 令牌一小时有效；refresh 令牌每次刷新都会换新（旧的随即作废）。</summary>
-public sealed record OAuthTokens(string AccessToken, string? RefreshToken, DateTimeOffset ExpiresAt);
+/// <summary>
+/// OAuth 令牌。access 令牌一小时有效；refresh 令牌每次刷新都会换新（旧的随即作废）。
+/// <paramref name="Subject"/> 是浏览器登录时校验过的 id_token 里的账号，刷新得到的令牌没有。
+/// </summary>
+public sealed record OAuthTokens(string AccessToken, string? RefreshToken, DateTimeOffset ExpiresAt, string? Subject = null);
 
 /// <summary>
 /// 用 CAN 账号登录（OAuth 2.1 授权码 + PKCE，公开客户端），应用在 https://platform.ceruleanavi.net 注册。
@@ -42,6 +47,7 @@ public static class OAuthLogin
         [JsonPropertyName("authorization_endpoint")] public string AuthorizationEndpoint { get; set; } = "";
         [JsonPropertyName("token_endpoint")] public string TokenEndpoint { get; set; } = "";
         [JsonPropertyName("userinfo_endpoint")] public string UserinfoEndpoint { get; set; } = "";
+        [JsonPropertyName("jwks_uri")] public string JwksUri { get; set; } = "";
         [JsonPropertyName("revocation_endpoint")] public string? RevocationEndpoint { get; set; }
     }
 
@@ -49,6 +55,7 @@ public static class OAuthLogin
     {
         [JsonPropertyName("access_token")] public string? AccessToken { get; set; }
         [JsonPropertyName("refresh_token")] public string? RefreshToken { get; set; }
+        [JsonPropertyName("id_token")] public string? IdToken { get; set; }
         [JsonPropertyName("expires_in")] public int ExpiresIn { get; set; }
         [JsonPropertyName("error")] public string? Error { get; set; }
         [JsonPropertyName("error_description")] public string? ErrorDescription { get; set; }
@@ -76,6 +83,7 @@ public static class OAuthLogin
         var verifier = RandomUrlSafe(32);
         var challenge = Base64Url(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)));
         var state = RandomUrlSafe(16);
+        var nonce = RandomUrlSafe(16);
 
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         // Windows 默认允许其他程序用 SO_REUSEADDR 绑定同一端口，抢走回调
@@ -88,31 +96,76 @@ public static class OAuthLogin
         var authorize = discovery.AuthorizationEndpoint
                         + (discovery.AuthorizationEndpoint.Contains('?') ? "&" : "?")
                         + Query(("response_type", "code"), ("client_id", ClientId), ("redirect_uri", redirectUri),
-                            ("scope", offlineAccess ? Scope + OfflineScope : Scope), ("state", state), ("code_challenge", challenge), ("code_challenge_method", "S256"));
+                            ("scope", offlineAccess ? Scope + OfflineScope : Scope), ("state", state), ("nonce", nonce), ("code_challenge", challenge), ("code_challenge_method", "S256"));
         Log.Info($"OAuth：打开浏览器授权，回调端口 {port}");
         (openBrowser ?? (url => Shell.Open(url)))(authorize);
 
         var code = await WaitForCodeAsync(listener, state, ct);
         Log.Info("OAuth：收到授权码，换取令牌");
-        return await RequestTokensAsync(discovery, ct,
+        var (tokens, idToken) = await RequestTokensAsync(discovery, ct,
             ("grant_type", "authorization_code"), ("code", code), ("redirect_uri", redirectUri),
             ("client_id", ClientId), ("code_verifier", verifier));
+        try
+        {
+            return Current = tokens with { Subject = await ValidateIdTokenAsync(discovery, idToken, nonce, ct) };
+        }
+        catch
+        {
+            // 令牌已经发出但不能用：在后台吊销，不留在服务器上
+            _ = SignOutAsync();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// 校验 id_token：RS256 签名（公钥来自 jwks_uri）、签发者、受众、有效期，以及 nonce 是本次登录的。返回其中的账号（sub）。
+    /// </summary>
+    private static async Task<string> ValidateIdTokenAsync(Discovery discovery, string? idToken, string nonce, CancellationToken ct)
+    {
+        // 每次登录都重新读取公钥，服务器更换密钥后不受影响
+        using var request = new HttpRequestMessage(HttpMethod.Get, discovery.JwksUri);
+        using var response = await CanApi.Shared.SendRawAsync(request, ct);
+        if (!response.IsSuccessStatusCode)
+            throw new ApiException("jwks", $"无法读取登录服务的公钥（HTTP {(int)response.StatusCode}），请稍后再试。", response.StatusCode);
+        IList<SecurityKey> keys;
+        try { keys = new JsonWebKeySet(await response.Content.ReadAsStringAsync(ct)).GetSigningKeys(); }
+        catch (Exception ex) when (ex is ArgumentException or JsonException)
+        {
+            throw new ApiException("jwks", "无法解析登录服务的公钥。");
+        }
+
+        var result = await new JsonWebTokenHandler().ValidateTokenAsync(idToken, new TokenValidationParameters
+        {
+            ValidIssuer = discovery.Issuer,
+            ValidAudience = ClientId,
+            IssuerSigningKeys = keys,
+            ValidAlgorithms = [SecurityAlgorithms.RsaSha256]
+        });
+        if (result.Exception is SecurityTokenExpiredException)
+            throw new ApiException("invalid_id_token", "登录信息已过期，请检查电脑的日期和时间是否正确，然后重新登录。");
+        if (!result.IsValid || result.SecurityToken is not JsonWebToken { Subject.Length: > 0 } token
+            || !token.TryGetPayloadValue<string>("nonce", out var actual) || actual != nonce)
+        {
+            Log.Warn($"OAuth：id_token 校验失败（{result.Exception?.GetType().Name ?? "nonce / sub"}）");
+            throw new ApiException("invalid_id_token", "无法验证登录服务返回的身份，已停止登录，请重新登录。");
+        }
+        return token.Subject;
     }
 
     /// <summary>用保存的 refresh 令牌换一组新令牌（旧的 refresh 令牌随即作废，要保存新的）。</summary>
     public static async Task<OAuthTokens> RefreshAsync(string refreshToken, CancellationToken ct = default)
     {
         var discovery = await GetDiscoveryAsync(ct);
-        return await RequestTokensAsync(discovery, ct,
-            ("grant_type", "refresh_token"), ("refresh_token", refreshToken), ("client_id", ClientId));
+        return (await RequestTokensAsync(discovery, ct,
+            ("grant_type", "refresh_token"), ("refresh_token", refreshToken), ("client_id", ClientId))).Tokens;
     }
 
-    /// <summary>读取账号信息（CAN ID、姓名、邮箱、等级）。</summary>
-    public static async Task<ApiUser> GetUserAsync(string accessToken, CancellationToken ct = default)
+    /// <summary>读取账号信息（CAN ID、姓名、邮箱、等级）；与 id_token 里的账号不一致时不接受。</summary>
+    public static async Task<ApiUser> GetUserAsync(OAuthTokens tokens, CancellationToken ct = default)
     {
         var discovery = await GetDiscoveryAsync(ct);
         using var request = new HttpRequestMessage(HttpMethod.Get, discovery.UserinfoEndpoint);
-        request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", accessToken);
+        request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", tokens.AccessToken);
         using var response = await CanApi.Shared.SendRawAsync(request, ct);
         // 只有 401 表示令牌失效；限流、服务器故障等是暂时的，不能因此丢掉保存的授权
         if (response.StatusCode == HttpStatusCode.Unauthorized)
@@ -122,6 +175,8 @@ public static class OAuthLogin
         var info = await ReadJsonAsync<Userinfo>(response, ct);
         if (info is null || string.IsNullOrWhiteSpace(info.Sub))
             throw new ApiException("invalid_response", "服务器没有返回账号信息。");
+        if (tokens.Subject is { } subject && subject != info.Sub)
+            throw new ApiException("subject_mismatch", "服务器返回的账号信息与登录的账号不一致，已停止登录。");
         return new ApiUser { Username = info.Sub, Name = info.Name ?? "", Email = info.Email, Rating = info.Rating ?? -1 };
     }
 
@@ -174,10 +229,11 @@ public static class OAuthLogin
                         ?? throw new ApiException("discovery", "无法解析登录服务的配置。");
         // JSON 里显式的 null 会写进这些属性
         if (string.IsNullOrEmpty(discovery.AuthorizationEndpoint) || string.IsNullOrEmpty(discovery.TokenEndpoint)
-            || string.IsNullOrEmpty(discovery.UserinfoEndpoint))
+            || string.IsNullOrEmpty(discovery.UserinfoEndpoint) || string.IsNullOrEmpty(discovery.JwksUri))
             throw new ApiException("discovery", "登录服务的配置不完整。");
         // 令牌只发给 CAN API，授权页只打开 CAN 网站（地址会交给系统打开，不能是任意协议）
         if (!CanApi.IsTrustedApi(discovery.Issuer) || !CanApi.IsTrustedApi(discovery.TokenEndpoint) || !CanApi.IsTrustedApi(discovery.UserinfoEndpoint)
+            || !CanApi.IsTrustedApi(discovery.JwksUri)
             || discovery.RevocationEndpoint is { Length: > 0 } revocation && !CanApi.IsTrustedApi(revocation)
             || !CanApi.IsTrustedWebsite(discovery.AuthorizationEndpoint))
             throw new ApiException("discovery", "登录服务的配置里有不可信的地址，已停止登录。");
@@ -191,7 +247,7 @@ public static class OAuthLogin
         catch (JsonException) { return null; }
     }
 
-    private static async Task<OAuthTokens> RequestTokensAsync(Discovery discovery, CancellationToken ct, params (string Key, string Value)[] form)
+    private static async Task<(OAuthTokens Tokens, string? IdToken)> RequestTokensAsync(Discovery discovery, CancellationToken ct, params (string Key, string Value)[] form)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, discovery.TokenEndpoint)
         {
@@ -212,7 +268,8 @@ public static class OAuthLogin
                 _ => $"登录失败：{body?.ErrorDescription ?? error}"
             }, response.StatusCode);
         }
-        return Current = new OAuthTokens(access, body.RefreshToken, DateTimeOffset.UtcNow.AddSeconds(Math.Max(60, body.ExpiresIn)));
+        Current = new OAuthTokens(access, body.RefreshToken, DateTimeOffset.UtcNow.AddSeconds(Math.Max(60, body.ExpiresIn)));
+        return (Current, body.IdToken);
     }
 
     /// <summary>同时处理的回调连接数上限（防止本机程序开大量空连接占用资源），超出的排队等待。</summary>

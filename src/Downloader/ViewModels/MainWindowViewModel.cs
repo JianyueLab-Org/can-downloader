@@ -38,6 +38,8 @@ public sealed partial class MainWindowViewModel : ViewModelBase
 
         if (manifest is not null)
             ApplyManifest(manifest, announce: false);
+        if (AccountStore.SaveFailed)
+            Notices.Add(new NoticeViewModel(NoticeKind.Warning, "无法安全地保存登录授权，自动登录不可用，下次启动需要重新登录。"));
 
         SelectedEntry = Products.FirstOrDefault(p => p.HasUpdate) ?? Products.FirstOrDefault();
         LastCheckText = manifest is null ? "" : $"已检查 {DateTime.Now:HH:mm}";
@@ -268,7 +270,7 @@ public sealed partial class MainWindowViewModel : ViewModelBase
         {
             Notices.Add(new NoticeViewModel(NoticeKind.Info,
                 $"软件库新增 {added.Count} 个项目：{string.Join("、", added.Select(p => p.Name))}",
-                "查看", () => SelectedEntry = added[0]));
+                "查看", () => ShowProduct(added[0])));
         }
 
         // 自动更新没能开始的（例如软件正在运行）仍然提示
@@ -279,6 +281,14 @@ public sealed partial class MainWindowViewModel : ViewModelBase
                 $"{updated.Count} 个已安装的软件有新版本：{string.Join("、", updated.Select(p => $"{p.Name} {p.LatestVersion}"))}",
                 "全部更新", UpdateAll));
         }
+    }
+
+    /// <summary>选中一个软件；被搜索过滤掉时先清空搜索。</summary>
+    private void ShowProduct(ProductViewModel product)
+    {
+        if (!Entries.Contains(product))
+            SearchText = "";
+        SelectedEntry = product;
     }
 
     private void RebuildEntries()
@@ -300,7 +310,8 @@ public sealed partial class MainWindowViewModel : ViewModelBase
                 Entries.Add(item);
         }
 
-        SelectedEntry = selected is ProductViewModel p && Products.Contains(p)
+        // 右侧详情始终对应左侧看得见的条目：原来选中的被过滤掉时改选第一个结果，没有结果时清空
+        SelectedEntry = selected is ProductViewModel p && Entries.Contains(p)
             ? p
             : Entries.OfType<ProductViewModel>().FirstOrDefault();
         // 列表清空时 ListBox 会把选择写回 null，这里再通知一次以恢复高亮

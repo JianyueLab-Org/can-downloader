@@ -39,6 +39,7 @@
       "description": "新一代 C# 飞行员客户端：一个程序同时支持 MSFS 2020 / 2024 和 X-Plane 11 / 12，完成登录、FSD 连线、语音、消息和飞行计划，不需要 Python。X-Plane 插件在安装目录的 XPC_for_CAN-plugin.zip 里。",
       "executable": "can-pilot.exe"
     },
+    // 以下两个旧版客户端 API 已不再发布，不会出现在软件库里；保留条目是为了让已经安装的仍显示名称并能打开（标为“已下架”）。
     {
       "id": "msfs-for-can",
       "name": "MSFS for CAN",

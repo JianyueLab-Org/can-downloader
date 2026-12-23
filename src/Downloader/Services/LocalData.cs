@@ -192,6 +192,9 @@ public static class AccountStore
         }
     }
 
+    /// <summary>最近一次要保存的令牌没能保存（密钥环不可用、文件写不进去）：本次照常使用，下次启动需要重新登录。</summary>
+    public static bool SaveFailed { get; private set; }
+
     /// <summary>保存或清除（<paramref name="refreshToken"/> 为 null）refresh 令牌，并写入文件。</summary>
     public static void SaveRefreshToken(AccountSettings settings, string? refreshToken)
     {
@@ -201,8 +204,14 @@ public static class AccountStore
         if (refreshToken is not null)
         {
             if (OperatingSystem.IsWindows())
-                settings.RefreshToken = Convert.ToBase64String(
-                    ProtectedData.Protect(Encoding.UTF8.GetBytes(refreshToken), Entropy, DataProtectionScope.CurrentUser));
+            {
+                try
+                {
+                    settings.RefreshToken = Convert.ToBase64String(
+                        ProtectedData.Protect(Encoding.UTF8.GetBytes(refreshToken), Entropy, DataProtectionScope.CurrentUser));
+                }
+                catch (CryptographicException ex) { Log.Warn($"无法加密登录授权，不保存：{ex.Message}"); }
+            }
             else
                 settings.TokenId = TokenVault.Store(refreshToken);
         }
@@ -215,6 +224,7 @@ public static class AccountStore
             Log.Warn($"保存 {FileName} 失败：{ex.Message}");
             saved = false;
         }
+        SaveFailed = refreshToken is not null && (!saved || (settings.RefreshToken ?? settings.TokenId) is null);
         if (OperatingSystem.IsWindows())
             return;
         // 编号没有写进文件的令牌以后找不到，不留在密钥环里
